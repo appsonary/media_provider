@@ -1,0 +1,21 @@
+{
+  "name": "sonary-media-provider",
+  "version": "1.0.26",
+  "description": "Fonte de músicas para busca, catálogo, rádio e reprodução online no Sonary.",
+  "license": "GPL-3.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/appsonary/media_provider.git"
+  },
+  "scripts": {
+    "build": "node scripts/build.js",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test --test-concurrency=1 --require ./tests/setup.js \"tests/*.test.js\""
+  },
+  "devDependencies": {
+    "@babel/core": "^7.24.0",
+    "@babel/preset-env": "^7.24.0",
+    "@babel/preset-typescript": "^7.24.0",
+    "typescript": "~5.3.3"
+  }
+}

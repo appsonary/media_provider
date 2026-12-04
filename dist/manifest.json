@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "id": "sonary-ytm-provider",
+  "name": "Sonary Media Provider",
+  "version": "1.0.26",
+  "description": "Fonte de músicas para busca, catálogo, rádio e reprodução online no Sonary.",
+  "repo": "https://github.com/appsonary/media_provider",
+  "entry": "./bundle.js",
+  "sha256": "0f63bffc308921457cb0dcb23912034ea179bcf64bb30846d5af927f247cfef9",
+  "allowedHosts": [
+    "www.youtube.com",
+    "music.youtube.com",
+    "*.googlevideo.com",
+    "invidious.projectsegfau.lt",
+    "invidious.f5.si",
+    "inv.nadeko.net"
+  ],
+  "syncRules": {
+    "mediaIdPattern": "^[a-zA-Z0-9_-]{11}$",
+    "directLinkHosts": [
+      "youtube.com",
+      "www.youtube.com",
+      "m.youtube.com",
+      "music.youtube.com",
+      "youtu.be",
+      "www.youtu.be"
+    ],
+    "letterboxThumbSubstrings": [
+      "hqdefault.jpg",
+      "sddefault.jpg"
+    ],
+    "fallbackArtworkTemplate": "https://i.ytimg.com/vi/{id}/hqdefault.jpg",
+    "stripArtistSuffixes": [
+      "- Topic",
+      "VEVO",
+      "(VEVO)",
+      "[Topic]"
+    ],
+    "syntheticArtistNames": [
+      "Release - Topic",
+      "Various Artists - Topic",
+      "Vários Artistas - Topic"
+    ],
+    "versionSuffixes": [
+      "a colors show",
+      "colors show",
+      "tiny desk",
+      "tiny desk concert",
+      "live lounge"
+    ]
+  }
+}
