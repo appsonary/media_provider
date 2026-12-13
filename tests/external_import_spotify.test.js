@@ -2924,3 +2924,259 @@ test('v1.0.32 spa-timeout telemetry includes safe path, recent ops and DOM row c
     env.cleanup();
   }
 });
+
+test('v1.0.33 DOM scroll container: ignores left sidebar viewport, scrolls real tracklist ancestor to extract all 45 virtualized tracks in aria-rowindex order', async () => {
+  const TOTAL_TRACKS = 45;
+  const ROW_HEIGHT = 56;
+  const VIEWPORT_HEIGHT = 500;
+  const TOTAL_HEIGHT = TOTAL_TRACKS * ROW_HEIGHT;
+  const restCalls = [];
+
+  // 1st [data-overlayscrollbars-viewport]: Left sidebar ("Sua Biblioteca") — MUST NOT be scrolled!
+  const sidebarViewport = {
+    scrollTop: 0,
+    clientHeight: 600,
+    scrollHeight: 2400,
+    hasAttribute: (attr) => attr === 'data-overlayscrollbars-viewport',
+    parentElement: null,
+  };
+
+  // 2nd [data-overlayscrollbars-viewport]: Real ancestor of the tracklist!
+  let _mainScrollTop = 0;
+  const mainTracklistViewport = {
+    get scrollTop() {
+      return _mainScrollTop;
+    },
+    set scrollTop(val) {
+      const maxTop = Math.max(0, TOTAL_HEIGHT - VIEWPORT_HEIGHT);
+      _mainScrollTop = Math.max(0, Math.min(maxTop, Number(val) || 0));
+    },
+    clientHeight: VIEWPORT_HEIGHT,
+    scrollHeight: TOTAL_HEIGHT,
+    hasAttribute: (attr) => attr === 'data-overlayscrollbars-viewport',
+    parentElement: null,
+  };
+
+  const tracklistContainer = {
+    scrollTop: 0,
+    clientHeight: TOTAL_HEIGHT,
+    scrollHeight: TOTAL_HEIGHT,
+    hasAttribute: () => false,
+    parentElement: mainTracklistViewport,
+    querySelector: (sel) =>
+      sel === '[role="grid"][aria-rowcount]'
+        ? { getAttribute: (a) => (a === 'aria-rowcount' ? String(TOTAL_TRACKS + 1) : null) }
+        : null,
+  };
+
+  function makeVirtualizedRows() {
+    // Only ~9 rows exist in the virtualized window around _mainScrollTop (plus 1 skeleton row)
+    const startIdx = Math.max(0, Math.floor(_mainScrollTop / ROW_HEIGHT));
+    const endIdx = Math.min(TOTAL_TRACKS, startIdx + 9);
+    const rows = [];
+    // Deliberately emit in reverse order inside each window to verify aria-rowindex sorting!
+    for (let idx = endIdx - 1; idx >= startIdx; idx -= 1) {
+      const trackNum = idx + 1;
+      const ariaRowIndex = trackNum + 1; // row 1 is header
+      const roleRowAncestor = {
+        getAttribute: (a) => (a === 'aria-rowindex' ? String(ariaRowIndex) : null),
+        parentElement: tracklistContainer,
+      };
+      rows.push({
+        parentElement: roleRowAncestor,
+        getAttribute: () => null, // aria-rowindex is ONLY on ancestor [role="row"]!
+        closest: (sel) => (sel === '[aria-rowindex]' ? roleRowAncestor : null),
+        textContent: `Track ${trackNum} Artist ${trackNum} 3:30`,
+        querySelector: (sel) => {
+          if (sel === 'a[href*="/episode/"]') return null;
+          if (sel === '[data-testid="internal-track-link"]' || sel === 'a[href*="/track/"]') {
+            return { textContent: `Track ${trackNum}` };
+          }
+          if (sel === 'a[href*="/album/"]') return { textContent: `Album ${trackNum}` };
+          if (sel === '[aria-colindex="5"]') return { textContent: '3:30' };
+          return null;
+        },
+        querySelectorAll: (sel) =>
+          sel === 'a[href*="/artist/"]' ? [{ textContent: `Artist ${trackNum}` }] : [],
+      });
+    }
+    // Add an unloaded skeleton row (no title) to ensure it is cleanly ignored
+    rows.push({
+      parentElement: tracklistContainer,
+      getAttribute: () => null,
+      textContent: '',
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    });
+    return rows;
+  }
+
+  const env = createSpotifyVmEnv({
+    hostname: 'open.spotify.com',
+    fastTimeouts: true,
+    sessionJson: {
+      accessToken: 'tok_dual_vp',
+      accessTokenExpirationTimestampMs: Date.now() + 3600_000,
+      isAnonymous: false,
+    },
+    querySelectorImpl: (sel) => {
+      if (sel === '[data-overlayscrollbars-viewport]') return sidebarViewport;
+      if (sel === '[data-testid="tracklist-row"]') return makeVirtualizedRows()[0];
+      if (sel === '[data-testid="playlist-tracklist"]') return tracklistContainer;
+      if (sel === '[role="grid"][aria-rowcount]') {
+        return { getAttribute: (a) => (a === 'aria-rowcount' ? String(TOTAL_TRACKS + 1) : null) };
+      }
+      return null;
+    },
+    querySelectorAllImpl: (sel) => {
+      if (sel === '[data-testid="tracklist-row"]') return makeVirtualizedRows();
+      return [];
+    },
+    historyImpl: {
+      pushState(_s, _t, pathUrl) {
+        env.window.location.pathname = pathUrl;
+      },
+    },
+    dispatchEventImpl: () => {},
+    fetchImpl: async (url) => {
+      restCalls.push(String(url));
+      return makeMockResponse({ status: 429, headers: { 'Retry-After': '35' }, json: {} });
+    },
+  });
+
+  try {
+    env.inject();
+    await flushMicrotasks();
+
+    env.sendHost({
+      type: 'fetch_playlist_tracks',
+      requestId: 'req_dual_vp',
+      playlistId: 'pl_meu_amapa',
+    });
+    await flushMicrotasks(60);
+
+    assert.strictEqual(restCalls.length, 0, 'Must never fall back to REST /v1');
+    assert.strictEqual(sidebarViewport.scrollTop, 0, 'Left sidebar viewport must NEVER be scrolled');
+    assert.ok(_mainScrollTop > 0, 'Real tracklist viewport must be scrolled');
+
+    const progressMsgs = env.postedMessages.filter(
+      (m) => m.type === 'import_tracks_progress' && m.requestId === 'req_dual_vp'
+    );
+    assert.ok(progressMsgs.length >= 2);
+    assert.strictEqual(progressMsgs[0].total, TOTAL_TRACKS);
+
+    const res = env.postedMessages.find(
+      (m) => m.type === 'import_tracks_result' && m.requestId === 'req_dual_vp'
+    );
+    assert.ok(res);
+    assert.strictEqual(res.tracks.length, TOTAL_TRACKS, 'Must extract all 45 tracks beyond 1st viewport');
+    for (let i = 0; i < TOTAL_TRACKS; i += 1) {
+      assert.strictEqual(res.tracks[i].title, `Track ${i + 1}`, `Order mismatch at index ${i}`);
+      assert.strictEqual(res.tracks[i].artist, `Artist ${i + 1}`);
+      assert.strictEqual(res.tracks[i].durationSec, 210);
+    }
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('v1.0.33 DOM scroll respects cancel_request immediately mid-scroll without emitting result or error', async () => {
+  let _scrollTop = 0;
+  const mainViewport = {
+    get scrollTop() {
+      return _scrollTop;
+    },
+    set scrollTop(v) {
+      _scrollTop = Math.max(0, Math.min(5000, Number(v) || 0));
+    },
+    clientHeight: 500,
+    scrollHeight: 5500,
+    hasAttribute: (a) => a === 'data-overlayscrollbars-viewport',
+    parentElement: null,
+  };
+
+  function makeRows() {
+    const idx = Math.floor(_scrollTop / 50) + 1;
+    return [
+      {
+        parentElement: mainViewport,
+        getAttribute: (a) => (a === 'aria-rowindex' ? String(idx + 1) : null),
+        textContent: `Song ${idx} Artist ${idx} 3:00`,
+        querySelector: (sel) => {
+          if (sel === 'a[href*="/episode/"]') return null;
+          if (sel === '[data-testid="internal-track-link"]' || sel === 'a[href*="/track/"]') {
+            return { textContent: `Song ${idx}` };
+          }
+          if (sel === '[aria-colindex="5"]') return { textContent: '3:00' };
+          return null;
+        },
+        querySelectorAll: (sel) => (sel === 'a[href*="/artist/"]' ? [{ textContent: `Artist ${idx}` }] : []),
+      },
+    ];
+  }
+
+  let sleepCount = 0;
+  let cancelCallback = null;
+  const env = createSpotifyVmEnv({
+    hostname: 'open.spotify.com',
+    sessionJson: {
+      accessToken: 'tok_dom_cancel',
+      accessTokenExpirationTimestampMs: Date.now() + 3600_000,
+      isAnonymous: false,
+    },
+    customTimers: {
+      setTimeout: (fn, ms) => {
+        if (ms === 9000) {
+          // Immediately expire SPA navigation wait so we enter DOM scroll right away
+          return setImmediate(fn);
+        }
+        sleepCount += 1;
+        if (sleepCount === 1) {
+          // Hold on first DOM scroll sleep so we can send cancel_request deterministically
+          cancelCallback = fn;
+          return { cancelled: false };
+        }
+        return setImmediate(fn);
+      },
+      clearTimeout: () => {},
+      setInterval: () => 0,
+      clearInterval: () => {},
+    },
+    querySelectorImpl: (sel) => {
+      if (sel === '[data-testid="tracklist-row"]') return makeRows()[0];
+      return null;
+    },
+    querySelectorAllImpl: (sel) => (sel === '[data-testid="tracklist-row"]') ? makeRows() : [],
+    historyImpl: {
+      pushState(_s, _t, pathUrl) {
+        env.window.location.pathname = pathUrl;
+      },
+    },
+    dispatchEventImpl: () => {},
+    fetchImpl: async () => makeMockResponse({ status: 429, json: {} }),
+  });
+
+  try {
+    env.inject();
+    await flushMicrotasks();
+
+    env.sendHost({
+      type: 'fetch_playlist_tracks',
+      requestId: 'req_dom_cancel',
+      playlistId: 'pl_cancel_dom',
+    });
+    await flushMicrotasks(15);
+    assert.strictEqual(typeof cancelCallback, 'function', 'Should be paused inside DOM scroll sleep');
+
+    env.sendHost({ type: 'cancel_request', requestId: 'req_dom_cancel' });
+    await flushMicrotasks(10);
+
+    assert.strictEqual(
+      env.postedMessages.some((m) => m.type === 'import_tracks_result' || m.type === 'import_error'),
+      false,
+      'Cancelled DOM extraction must not emit result or error'
+    );
+  } finally {
+    env.cleanup();
+  }
+});
