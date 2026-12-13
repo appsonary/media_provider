@@ -30,6 +30,7 @@ const IMPORT_AUTH_HOSTS = [
   'open.spotify.com',
   'api.spotify.com',
   'api-partner.spotify.com',
+  'clienttoken.spotify.com',
   'challenge.spotify.com',
   'login5.spotify.com',
   'www.spotify.com',

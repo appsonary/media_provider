@@ -22,6 +22,10 @@ const MAX_IMPORT_AUTH_HOSTS = 20;
 const SAFE_HOST_PATTERN_REGEX =
   /^(\*\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 
+const SAMPLE_HASH_LIB = 'a'.repeat(64);
+const SAMPLE_HASH_PL = 'b'.repeat(64);
+const SAMPLE_HASH_LIKED = 'c'.repeat(64);
+
 function isHostAllowedByAllowlist(hostname, allowedHosts) {
   const normalized = String(hostname || '').trim().toLowerCase();
   if (!normalized) return false;
@@ -63,7 +67,7 @@ function makeMockResponse({ ok, status = 200, json, headers = {} }) {
   return resp;
 }
 
-function flushMicrotasks(rounds = 8) {
+function flushMicrotasks(rounds = 12) {
   let p = Promise.resolve();
   for (let i = 0; i < rounds; i += 1) {
     p = p.then(() => new Promise((r) => setImmediate(r)));
@@ -74,30 +78,53 @@ function flushMicrotasks(rounds = 8) {
 function createSpotifyVmEnv({
   hostname = 'open.spotify.com',
   sessionJson = undefined,
+  readyState = 'complete',
+  webpackChunks = undefined,
   fetchImpl,
   customTimers = null,
+  fastTimeouts = true,
 } = {}) {
   const postedMessages = [];
+  const recordedTimeoutDelays = [];
   const activeIntervals = new Set();
   const activeTimeouts = new Set();
+  const domListeners = Object.create(null);
 
   const wrappedSetTimeout = customTimers?.setTimeout
     ? customTimers.setTimeout
-    : (fn, ms) => {
-        const id = setTimeout(() => {
-          activeTimeouts.delete(id);
-          fn();
-        }, ms);
-        activeTimeouts.add(id);
-        if (typeof id.unref === 'function') id.unref();
-        return id;
-      };
+    : fastTimeouts
+      ? (fn, ms) => {
+          recordedTimeoutDelays.push(ms);
+          const id = setImmediate(() => {
+            activeTimeouts.delete(id);
+            fn();
+          });
+          activeTimeouts.add(id);
+          return id;
+        }
+      : (fn, ms) => {
+          recordedTimeoutDelays.push(ms);
+          const id = setTimeout(() => {
+            activeTimeouts.delete(id);
+            fn();
+          }, ms);
+          activeTimeouts.add(id);
+          if (typeof id.unref === 'function') id.unref();
+          return id;
+        };
+
   const wrappedClearTimeout = customTimers?.clearTimeout
     ? customTimers.clearTimeout
-    : (id) => {
-        activeTimeouts.delete(id);
-        clearTimeout(id);
-      };
+    : fastTimeouts
+      ? (id) => {
+          activeTimeouts.delete(id);
+          clearImmediate(id);
+        }
+      : (id) => {
+          activeTimeouts.delete(id);
+          clearTimeout(id);
+        };
+
   const wrappedSetInterval = customTimers?.setInterval
     ? customTimers.setInterval
     : (fn, ms) => {
@@ -114,6 +141,7 @@ function createSpotifyVmEnv({
       };
 
   const mockDocument = {
+    readyState,
     getElementById(id) {
       if (id === 'session' && sessionJson !== undefined) {
         return {
@@ -122,6 +150,10 @@ function createSpotifyVmEnv({
         };
       }
       return null;
+    },
+    addEventListener(event, cb) {
+      if (!domListeners[event]) domListeners[event] = [];
+      domListeners[event].push(cb);
     },
   };
 
@@ -136,6 +168,7 @@ function createSpotifyVmEnv({
         postedMessages.push(JSON.parse(String(raw)));
       },
     },
+    ...(webpackChunks !== undefined ? { webpackChunkclient_web: webpackChunks } : {}),
   };
 
   const ctx = vm.createContext({
@@ -158,6 +191,7 @@ function createSpotifyVmEnv({
     Error,
     Set,
     Map,
+    Infinity,
     isFinite,
     parseInt,
     encodeURIComponent,
@@ -175,23 +209,36 @@ function createSpotifyVmEnv({
     sandboxWindow.__SONARY_IMPORT_ON_HOST_MESSAGE__(msg);
   }
 
+  function fireDomEvent(name) {
+    mockDocument.readyState = 'interactive';
+    const list = domListeners[name] || [];
+    domListeners[name] = [];
+    for (const cb of list) cb();
+  }
+
   function cleanup() {
     for (const id of activeIntervals) clearInterval(id);
-    for (const id of activeTimeouts) clearTimeout(id);
+    for (const id of activeTimeouts) {
+      if (fastTimeouts) clearImmediate(id);
+      else clearTimeout(id);
+    }
     activeIntervals.clear();
     activeTimeouts.clear();
   }
 
   return {
     window: sandboxWindow,
+    document: mockDocument,
     postedMessages,
+    recordedTimeoutDelays,
     inject,
     sendHost,
+    fireDomEvent,
     cleanup,
   };
 }
 
-test('Contract & Manifest: importAuthHosts, bundle SHA-256, version, sources and scriptCode constraints match Stage 1', async () => {
+test('Contract & Manifest: importAuthHosts (with clienttoken), Desktop UA, bundle SHA-256, version and scriptCode constraints match Stage 1', async () => {
   const pkg = JSON.parse(fs.readFileSync(PACKAGE_PATH, 'utf8'));
   const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
   const bundleCode = fs.readFileSync(BUNDLE_PATH, 'utf8');
@@ -205,9 +252,9 @@ test('Contract & Manifest: importAuthHosts, bundle SHA-256, version, sources and
     .digest('hex');
   assert.strictEqual(manifest.sha256, actualSha);
 
-  // 2. importAuthHosts validation (HTTPS public hosts, <= 20, core Spotify hosts present)
+  // 2. importAuthHosts validation (HTTPS public hosts, <= 20, core Spotify hosts + clienttoken present)
   assert.ok(Array.isArray(manifest.importAuthHosts));
-  assert.ok(manifest.importAuthHosts.length >= 6);
+  assert.ok(manifest.importAuthHosts.length >= 7);
   assert.ok(manifest.importAuthHosts.length <= MAX_IMPORT_AUTH_HOSTS);
   for (const host of manifest.importAuthHosts) {
     assert.match(host, SAFE_HOST_PATTERN_REGEX);
@@ -218,6 +265,7 @@ test('Contract & Manifest: importAuthHosts, bundle SHA-256, version, sources and
     'open.spotify.com',
     'api.spotify.com',
     'api-partner.spotify.com',
+    'clienttoken.spotify.com',
     'challenge.spotify.com',
     'login5.spotify.com',
   ]) {
@@ -264,6 +312,9 @@ test('Contract & Manifest: importAuthHosts, bundle SHA-256, version, sources and
     const spotify = sources[0];
     assert.strictEqual(spotify.id, SPOTIFY_SOURCE_ID);
     assert.strictEqual(spotify.name, 'Spotify');
+    assert.ok(typeof spotify.userAgent === 'string' && spotify.userAgent.includes('Chrome/'));
+    assert.strictEqual(/;\s*wv\b/i.test(spotify.userAgent), false, 'UA must not include WebView wv');
+    assert.strictEqual(/\bMobile\b/i.test(spotify.userAgent), false, 'UA should be Desktop Chrome for full Web Player');
 
     const loginParsed = new URL(spotify.loginUrl);
     assert.strictEqual(loginParsed.protocol, 'https:');
@@ -283,8 +334,8 @@ test('Contract & Manifest: importAuthHosts, bundle SHA-256, version, sources and
     assert.ok(scriptPayload.scriptCode.length > 500);
     assert.ok(scriptPayload.scriptCode.length <= MAX_EXTERNAL_IMPORT_SCRIPT_BYTES);
     assert.ok(
-      scriptPayload.scriptCode.length < 25 * 1024,
-      `scriptCode should stay compact (<25KB), got ${scriptPayload.scriptCode.length} bytes`
+      scriptPayload.scriptCode.length < 64 * 1024,
+      `scriptCode should stay compact (<64KB), got ${scriptPayload.scriptCode.length} bytes`
     );
     assert.strictEqual(/<\/script/i.test(scriptPayload.scriptCode), false);
 
@@ -294,7 +345,6 @@ test('Contract & Manifest: importAuthHosts, bundle SHA-256, version, sources and
 });
 
 test('Auth detection & double-injection guard: accounts.spotify.com and anonymous sessions emit import_auth_required; authenticated DOM session emits import_ready once', async () => {
-  // Case 1: Login page on accounts.spotify.com
   const loginEnv = createSpotifyVmEnv({ hostname: 'accounts.spotify.com' });
   try {
     loginEnv.inject();
@@ -306,7 +356,6 @@ test('Auth detection & double-injection guard: accounts.spotify.com and anonymou
     loginEnv.cleanup();
   }
 
-  // Case 2: open.spotify.com with anonymous DOM session (isAnonymous: true)
   const anonDomEnv = createSpotifyVmEnv({
     hostname: 'open.spotify.com',
     sessionJson: {
@@ -325,7 +374,6 @@ test('Auth detection & double-injection guard: accounts.spotify.com and anonymou
     anonDomEnv.cleanup();
   }
 
-  // Case 3: open.spotify.com with anonymous /get_access_token response
   const anonFetchEnv = createSpotifyVmEnv({
     hostname: 'open.spotify.com',
     fetchImpl: async (url) => {
@@ -348,7 +396,6 @@ test('Auth detection & double-injection guard: accounts.spotify.com and anonymou
     anonFetchEnv.cleanup();
   }
 
-  // Case 4: Authenticated DOM session + Stage 1 guarded wrapper + double injection guard
   const secretToken = 'BQ_SUPER_SECRET_TOKEN_NEVER_LEAK';
   const authEnv = createSpotifyVmEnv({
     hostname: 'open.spotify.com',
@@ -361,12 +408,528 @@ test('Auth detection & double-injection guard: accounts.spotify.com and anonymou
   try {
     const guardedScript = `(function(){if(window.__SONARY_IMPORT_INJECTED__==="sonary_import:spotify"){return;}window.__SONARY_IMPORT_INJECTED__="sonary_import:spotify";${SPOTIFY_IMPORT_SCRIPT_CODE}\n})();true;`;
     authEnv.inject(guardedScript);
-    authEnv.inject(); // second injection must be ignored by internal guard
+    authEnv.inject();
     await flushMicrotasks();
     assert.deepStrictEqual(authEnv.postedMessages, [{ type: 'import_ready', sourceId: 'spotify' }]);
     assert.strictEqual(JSON.stringify(authEnv.postedMessages).includes(secretToken), false);
   } finally {
     authEnv.cleanup();
+  }
+});
+
+test('Passive beforeContentLoaded interception captures Authorization, client-token, app-version, libraryV3 hash & response, skips /v1/me, and serves list_playlists from cache + Pathfinder pagination', async () => {
+  const outboundCalls = [];
+  const secretBearer = 'BQ_SPA_SECRET_BEARER';
+  const secretClient = 'CT_SPA_SECRET_CLIENT';
+
+  const env = createSpotifyVmEnv({
+    hostname: 'open.spotify.com',
+    readyState: 'loading',
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      outboundCalls.push({ url: u, method: init?.method || 'GET', headers: init?.headers, body: init?.body });
+
+      if (u === 'https://api-partner.spotify.com/pathfinder/v2/query' && init?.method === 'POST') {
+        const body = JSON.parse(init.body);
+        if (body.operationName === 'libraryV3' && body.variables?.offset === 0) {
+          return makeMockResponse({
+            status: 200,
+            json: {
+              data: {
+                me: {
+                  libraryV3: {
+                    totalCount: 4,
+                    items: [
+                      {
+                        item: {
+                          __typename: 'PseudoPlaylistResponseWrapper',
+                          _uri: 'spotify:user:u1:collection',
+                          data: { __typename: 'PseudoPlaylist', uri: 'spotify:user:u1:collection', count: 87 },
+                        },
+                      },
+                      {
+                        item: {
+                          __typename: 'PlaylistResponseWrapper',
+                          _uri: 'spotify:playlist:pl_pf_1',
+                          data: {
+                            __typename: 'Playlist',
+                            uri: 'spotify:playlist:pl_pf_1',
+                            name: '<b>Focus &amp; Code</b>',
+                            description: 'Deep work',
+                            content: { totalCount: 34 },
+                            images: { items: [{ sources: [{ url: 'https://i.scdn.co/image/focus.jpg' }] }] },
+                          },
+                        },
+                      },
+                      {
+                        // Non-playlist item (Album) must be ignored
+                        item: {
+                          __typename: 'AlbumResponseWrapper',
+                          _uri: 'spotify:album:alb_ignored',
+                          data: { __typename: 'Album', uri: 'spotify:album:alb_ignored', name: 'Some Album' },
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          });
+        }
+        if (body.operationName === 'libraryV3' && body.variables?.offset === 3) {
+          return makeMockResponse({
+            status: 200,
+            json: {
+              data: {
+                me: {
+                  libraryV3: {
+                    totalCount: 4,
+                    items: [
+                      {
+                        item: {
+                          __typename: 'PlaylistResponseWrapper',
+                          _uri: 'spotify:playlist:pl_pf_2',
+                          data: {
+                            __typename: 'Playlist',
+                            uri: 'spotify:playlist:pl_pf_2',
+                            name: 'Privada Pathfinder',
+                            description: '',
+                            content: { totalCount: 12 },
+                            images: { items: [] },
+                          },
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          });
+        }
+      }
+      return makeMockResponse({ status: 404, json: {} });
+    },
+  });
+
+  try {
+    env.inject();
+    await flushMicrotasks();
+    assert.strictEqual(env.postedMessages.length, 0, 'Still waiting during loading phase');
+
+    // Simulate Spotify SPA making its own initial libraryV3 call
+    await env.window.fetch('https://api-partner.spotify.com/pathfinder/v2/query', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${secretBearer}`,
+        'client-token': secretClient,
+        'app-platform': 'WebPlayer',
+        'spotify-app-version': '1.2.50',
+      },
+      body: JSON.stringify({
+        operationName: 'libraryV3',
+        variables: { filters: [], order: null, textFilter: '', offset: 0, limit: 50 },
+        extensions: { persistedQuery: { version: 1, sha256Hash: SAMPLE_HASH_LIB } },
+      }),
+    });
+    await flushMicrotasks();
+
+    // Must immediately emit import_ready WITHOUT calling GET /v1/me!
+    assert.deepStrictEqual(env.postedMessages, [{ type: 'import_ready', sourceId: 'spotify' }]);
+    assert.strictEqual(
+      outboundCalls.some((c) => c.url.includes('/v1/me')),
+      false,
+      'Must not waste an extra GET /v1/me call when SPA libraryV3 already confirmed user session'
+    );
+
+    const callsBeforeList = outboundCalls.length;
+    env.sendHost({ type: 'list_playlists', requestId: 'req_pf_lib' });
+    await flushMicrotasks(20);
+
+    // Page 0 came from cache; only page 1 (offset=3) should have been fetched via Pathfinder!
+    const newCalls = outboundCalls.slice(callsBeforeList);
+    assert.strictEqual(newCalls.length, 1);
+    assert.strictEqual(newCalls[0].url, 'https://api-partner.spotify.com/pathfinder/v2/query');
+    assert.strictEqual(newCalls[0].headers['client-token'], secretClient);
+    assert.strictEqual(newCalls[0].headers['app-platform'], 'WebPlayer');
+    assert.strictEqual(newCalls[0].headers['spotify-app-version'], '1.2.50');
+    const reqBody = JSON.parse(newCalls[0].body);
+    assert.strictEqual(reqBody.extensions.persistedQuery.sha256Hash, SAMPLE_HASH_LIB);
+    assert.strictEqual(reqBody.variables.offset, 3);
+    assert.ok(env.recordedTimeoutDelays.includes(180), 'Should pace subsequent pages by 180ms');
+
+    const resMsg = env.postedMessages.find((m) => m.type === 'import_playlists_result');
+    assert.ok(resMsg);
+    assert.deepStrictEqual(resMsg.playlists, [
+      {
+        id: SPOTIFY_LIKED_SONGS_ID,
+        name: 'Músicas Curtidas',
+        description: null,
+        trackCount: 87,
+        coverUrl: null,
+        isLikedSongs: true,
+      },
+      {
+        id: 'pl_pf_1',
+        name: 'Focus & Code',
+        description: 'Deep work',
+        trackCount: 34,
+        coverUrl: 'https://i.scdn.co/image/focus.jpg',
+        isLikedSongs: false,
+      },
+      {
+        id: 'pl_pf_2',
+        name: 'Privada Pathfinder',
+        description: null,
+        trackCount: 12,
+        coverUrl: null,
+        isLikedSongs: false,
+      },
+    ]);
+
+    const serialized = JSON.stringify(env.postedMessages);
+    assert.strictEqual(serialized.includes(secretBearer), false);
+    assert.strictEqual(serialized.includes(secretClient), false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('Pathfinder tracks extraction (webpack hash discovery): extracts playlists & Liked Songs via Pathfinder, filtering episodes/nulls/empty local tracks', async () => {
+  const mockWebpack = [
+    [
+      [1],
+      {
+        100: new Function(
+          `return { a: ["fetchPlaylistContents","query","${SAMPLE_HASH_PL}"], b: ["fetchLibraryTracks","query","${SAMPLE_HASH_LIKED}"] };`
+        ),
+      },
+    ],
+  ];
+
+  const pfOpsCalled = [];
+  const env = createSpotifyVmEnv({
+    hostname: 'open.spotify.com',
+    webpackChunks: mockWebpack,
+    sessionJson: {
+      accessToken: 'tok_pf_tracks',
+      accessTokenExpirationTimestampMs: Date.now() + 3600_000,
+      isAnonymous: false,
+    },
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u === 'https://clienttoken.spotify.com/v1/clienttoken') {
+        return makeMockResponse({ status: 200, json: { granted_token: { token: 'ct_from_endpoint' } } });
+      }
+      if (u === 'https://api-partner.spotify.com/pathfinder/v2/query') {
+        const body = JSON.parse(init.body);
+        pfOpsCalled.push({ op: body.operationName, hash: body.extensions.persistedQuery.sha256Hash, offset: body.variables.offset });
+        if (body.operationName === 'fetchPlaylistContents') {
+          if (body.variables.offset === 0) {
+            return makeMockResponse({
+              status: 200,
+              json: {
+                data: {
+                  playlistV2: {
+                    content: {
+                      totalCount: 5,
+                      items: [
+                        {
+                          itemV2: {
+                            __typename: 'TrackResponseWrapper',
+                            data: {
+                              __typename: 'Track',
+                              uri: 'spotify:track:t1',
+                              name: 'Midnight City',
+                              trackDuration: { totalMilliseconds: 243500 },
+                              artists: { items: [{ profile: { name: 'M83' } }, { profile: { name: 'Guest' } }] },
+                              albumOfTrack: { name: "Hurry Up, We're Dreaming" },
+                            },
+                          },
+                        },
+                        {
+                          itemV2: {
+                            __typename: 'EpisodeResponseWrapper',
+                            data: { __typename: 'Episode', uri: 'spotify:episode:ep1', name: 'Podcast Ep' },
+                          },
+                        },
+                        { itemV2: { __typename: 'NotFound', data: {} } },
+                        {
+                          itemV2: {
+                            __typename: 'LocalTrackResponseWrapper',
+                            data: { __typename: 'LocalTrack', uri: 'spotify:local:::file:120', name: 'raw.mp3', artists: { items: [] } },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            });
+          }
+          return makeMockResponse({
+            status: 200,
+            json: {
+              data: {
+                playlistV2: {
+                  content: {
+                    totalCount: 5,
+                    items: [
+                      {
+                        itemV2: {
+                          __typename: 'TrackResponseWrapper',
+                          data: {
+                            __typename: 'Track',
+                            uri: 'spotify:track:t2',
+                            name: 'Intro &amp; Outro',
+                            duration: { totalMilliseconds: 180200 },
+                            artists: { items: [{ profile: { name: 'The xx' } }] },
+                            albumOfTrack: { name: 'xx' },
+                          },
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          });
+        }
+        if (body.operationName === 'fetchLibraryTracks') {
+          return makeMockResponse({
+            status: 200,
+            json: {
+              data: {
+                me: {
+                  library: {
+                    tracks: {
+                      totalCount: 1,
+                      items: [
+                        {
+                          track: {
+                            data: {
+                              __typename: 'Track',
+                              uri: 'spotify:track:liked1',
+                              name: 'Liked Song PF',
+                              duration: { totalMilliseconds: 199600 },
+                              artists: { items: [{ profile: { name: 'Artist PF' } }] },
+                              albumOfTrack: { name: 'Album PF' },
+                            },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            },
+          });
+        }
+      }
+      return makeMockResponse({ status: 404, json: {} });
+    },
+  });
+
+  try {
+    env.inject();
+    await flushMicrotasks();
+
+    // SPA obtains client-token via clienttoken.spotify.com
+    await env.window.fetch('https://clienttoken.spotify.com/v1/clienttoken', { method: 'POST', body: '{}' });
+    await flushMicrotasks();
+
+    // 1. Fetch regular playlist tracks via Pathfinder
+    env.sendHost({ type: 'fetch_playlist_tracks', requestId: 'req_pf_tr', playlistId: 'pl_xyz' });
+    await flushMicrotasks(20);
+
+    const trRes = env.postedMessages.find((m) => m.type === 'import_tracks_result' && m.requestId === 'req_pf_tr');
+    assert.ok(trRes);
+    assert.deepStrictEqual(trRes.tracks, [
+      {
+        title: 'Midnight City',
+        artist: 'M83',
+        artists: ['M83', 'Guest'],
+        album: "Hurry Up, We're Dreaming",
+        durationSec: 244,
+      },
+      {
+        title: 'Intro & Outro',
+        artist: 'The xx',
+        artists: ['The xx'],
+        album: 'xx',
+        durationSec: 180,
+      },
+    ]);
+
+    // 2. Fetch Liked Songs via Pathfinder fetchLibraryTracks
+    env.sendHost({ type: 'fetch_playlist_tracks', requestId: 'req_pf_liked', playlistId: SPOTIFY_LIKED_SONGS_ID });
+    await flushMicrotasks(20);
+
+    const likedRes = env.postedMessages.find((m) => m.type === 'import_tracks_result' && m.requestId === 'req_pf_liked');
+    assert.ok(likedRes);
+    assert.deepStrictEqual(likedRes.tracks, [
+      {
+        title: 'Liked Song PF',
+        artist: 'Artist PF',
+        artists: ['Artist PF'],
+        album: 'Album PF',
+        durationSec: 200,
+      },
+    ]);
+
+    assert.strictEqual(pfOpsCalled[0].op, 'fetchPlaylistContents');
+    assert.strictEqual(pfOpsCalled[0].hash, SAMPLE_HASH_PL);
+    assert.strictEqual(pfOpsCalled[2].op, 'fetchLibraryTracks');
+    assert.strictEqual(pfOpsCalled[2].hash, SAMPLE_HASH_LIKED);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('Bidirectional fallback: PersistedQueryNotFound falls back to REST /v1 (with client-token + app-platform), and REST /v1/me/tracks 429 does not abort list_playlists', async () => {
+  const restHeadersSeen = [];
+  let likedProbeCalls = 0;
+
+  const env = createSpotifyVmEnv({
+    hostname: 'open.spotify.com',
+    sessionJson: {
+      accessToken: 'tok_fb',
+      accessTokenExpirationTimestampMs: Date.now() + 3600_000,
+      isAnonymous: false,
+    },
+    webpackChunks: [
+      [[1], { 1: new Function(`return ["libraryV3","query","${SAMPLE_HASH_LIB}"];`) }],
+    ],
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u === 'https://clienttoken.spotify.com/v1/clienttoken') {
+        return makeMockResponse({ status: 200, json: { granted_token: { token: 'ct_fb' } } });
+      }
+      if (u === 'https://api-partner.spotify.com/pathfinder/v2/query') {
+        return makeMockResponse({
+          status: 200,
+          json: {
+            errors: [{ message: 'PersistedQueryNotFound', extensions: { code: 'PERSISTED_QUERY_NOT_FOUND' } }],
+          },
+        });
+      }
+      if (u === 'https://api.spotify.com/v1/me/tracks?limit=1&offset=0') {
+        likedProbeCalls += 1;
+        restHeadersSeen.push(init.headers);
+        return makeMockResponse({ status: 429, headers: { 'Retry-After': '30' }, json: {} });
+      }
+      if (u === 'https://api.spotify.com/v1/me/playlists?limit=50&offset=0') {
+        restHeadersSeen.push(init.headers);
+        return makeMockResponse({
+          status: 200,
+          json: {
+            total: 1,
+            next: null,
+            items: [
+              { id: 'pl_rest_ok', name: 'Sobreviveu ao 429', description: null, tracks: { total: 5 }, images: [] },
+            ],
+          },
+        });
+      }
+      return makeMockResponse({ status: 404, json: {} });
+    },
+  });
+
+  try {
+    env.inject();
+    await flushMicrotasks();
+    await env.window.fetch('https://clienttoken.spotify.com/v1/clienttoken', { method: 'POST', body: '{}' });
+    await flushMicrotasks();
+
+    env.sendHost({ type: 'list_playlists', requestId: 'req_fb_1' });
+    await flushMicrotasks(20);
+
+    // Optional liked probe must fail fast (1 call, 0 retries) and not abort list_playlists
+    assert.strictEqual(likedProbeCalls, 1);
+    assert.strictEqual(restHeadersSeen[0]['client-token'], 'ct_fb');
+    assert.strictEqual(restHeadersSeen[0]['app-platform'], 'WebPlayer');
+
+    const resMsg = env.postedMessages.find((m) => m.type === 'import_playlists_result');
+    assert.ok(resMsg);
+    assert.deepStrictEqual(resMsg.playlists, [
+      {
+        id: 'pl_rest_ok',
+        name: 'Sobreviveu ao 429',
+        description: null,
+        trackCount: 5,
+        coverUrl: null,
+        isLikedSongs: false,
+      },
+    ]);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('REST 429 -> Pathfinder fallback: when REST /v1/me/playlists returns 429 and Pathfinder becomes available, recovers via Pathfinder', async () => {
+  const env = createSpotifyVmEnv({
+    hostname: 'open.spotify.com',
+    sessionJson: {
+      accessToken: 'tok_r2p',
+      accessTokenExpirationTimestampMs: Date.now() + 3600_000,
+      isAnonymous: false,
+    },
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.startsWith('https://api.spotify.com/v1/me/')) {
+        // Simulate SPA capturing libraryV3 while REST is failing with 429
+        if (u.includes('/v1/me/playlists')) {
+          void env.window.fetch('https://api-partner.spotify.com/pathfinder/v2/query', {
+            method: 'POST',
+            headers: { Authorization: 'Bearer tok_r2p', 'client-token': 'ct_late' },
+            body: JSON.stringify({
+              operationName: 'libraryV3',
+              variables: { offset: 0, limit: 50 },
+              extensions: { persistedQuery: { version: 1, sha256Hash: SAMPLE_HASH_LIB } },
+            }),
+          });
+        }
+        return makeMockResponse({ status: 429, headers: { 'Retry-After': '0' }, json: {} });
+      }
+      if (u === 'https://api-partner.spotify.com/pathfinder/v2/query') {
+        return makeMockResponse({
+          status: 200,
+          json: {
+            data: {
+              me: {
+                libraryV3: {
+                  totalCount: 1,
+                  items: [
+                    {
+                      item: {
+                        __typename: 'PlaylistResponseWrapper',
+                        _uri: 'spotify:playlist:pl_recovered_pf',
+                        data: { __typename: 'Playlist', uri: 'spotify:playlist:pl_recovered_pf', name: 'Via Pathfinder', content: { totalCount: 9 } },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        });
+      }
+      return makeMockResponse({ status: 404, json: {} });
+    },
+  });
+
+  try {
+    env.inject();
+    await flushMicrotasks();
+
+    env.sendHost({ type: 'list_playlists', requestId: 'req_r2p' });
+    await flushMicrotasks(25);
+
+    const resMsg = env.postedMessages.find((m) => m.type === 'import_playlists_result');
+    assert.ok(resMsg);
+    assert.strictEqual(resMsg.playlists.length, 1);
+    assert.strictEqual(resMsg.playlists[0].id, 'pl_recovered_pf');
+  } finally {
+    env.cleanup();
   }
 });
 
@@ -412,7 +975,6 @@ test('Passive fetch interceptor captures SPA Bearer + client-token when /get_acc
     await flushMicrotasks();
     assert.strictEqual(env.postedMessages.length, 0, 'Should still be waiting for SPA token');
 
-    // Simulate Spotify's own web player calling api-partner with Bearer + client-token
     await env.window.fetch('https://api-partner.spotify.com/pathfinder/v2/query', {
       method: 'POST',
       headers: {
@@ -435,7 +997,7 @@ test('Passive fetch interceptor captures SPA Bearer + client-token when /get_acc
   }
 });
 
-test('list_playlists: includes Músicas Curtidas, paginates multiple pages, deduplicates, cleans HTML and keeps safe HTTPS covers', async () => {
+test('list_playlists (REST): includes Músicas Curtidas, paginates multiple pages, deduplicates, cleans HTML and keeps safe HTTPS covers', async () => {
   const requestedUrls = [];
   const env = createSpotifyVmEnv({
     hostname: 'open.spotify.com',
@@ -513,7 +1075,7 @@ test('list_playlists: includes Músicas Curtidas, paginates multiple pages, dedu
     assert.deepStrictEqual(env.postedMessages, [{ type: 'import_ready', sourceId: 'spotify' }]);
 
     env.sendHost({ type: 'list_playlists', requestId: 'req_pl_1' });
-    await flushMicrotasks();
+    await flushMicrotasks(20);
 
     const resultMsg = env.postedMessages.find((m) => m.type === 'import_playlists_result');
     assert.ok(resultMsg);
@@ -560,7 +1122,7 @@ test('list_playlists: includes Músicas Curtidas, paginates multiple pages, dedu
   }
 });
 
-test('fetch_playlist_tracks: filters podcasts, null items, and empty local files, rounds durationSec, keeps main artist + artists[], and falls back from /tracks to /items', async () => {
+test('fetch_playlist_tracks (REST): filters podcasts, null items, and empty local files, rounds durationSec, keeps main artist + artists[], and falls back from /tracks to /items', async () => {
   const requestedUrls = [];
   const env = createSpotifyVmEnv({
     hostname: 'open.spotify.com',
@@ -573,7 +1135,6 @@ test('fetch_playlist_tracks: filters podcasts, null items, and empty local files
       const u = String(url);
       requestedUrls.push(u);
 
-      // /tracks returns 404 -> must fallback to /items
       if (u.startsWith('https://api.spotify.com/v1/playlists/pl_mixed/tracks')) {
         return makeMockResponse({ status: 404, json: { error: { status: 404 } } });
       }
@@ -592,7 +1153,7 @@ test('fetch_playlist_tracks: filters podcasts, null items, and empty local files
                   name: 'Starboy',
                   artists: [{ name: 'The Weeknd' }, { name: 'Daft Punk' }, { name: 'the weeknd' }],
                   album: { name: 'Starboy (Deluxe)' },
-                  duration_ms: 230456, // 230.456 -> rounds to 230
+                  duration_ms: 230456,
                   external_ids: { isrc: 'USUG11600976' },
                 },
               },
@@ -606,10 +1167,7 @@ test('fetch_playlist_tracks: filters podcasts, null items, and empty local files
                   duration_ms: 1800000,
                 },
               },
-              {
-                is_local: false,
-                item: null,
-              },
+              { is_local: false, item: null },
               null,
               {
                 is_local: true,
@@ -640,7 +1198,7 @@ test('fetch_playlist_tracks: filters podcasts, null items, and empty local files
                   name: '<i>Bohemian &amp; Rhapsody</i>',
                   artists: [{ name: 'Queen' }],
                   album: { name: 'A Night at the Opera' },
-                  duration_ms: 354600, // 354.6 -> rounds to 355
+                  duration_ms: 354600,
                   external_ids: { isrc: 'GBUM71029604' },
                 },
               },
@@ -651,7 +1209,7 @@ test('fetch_playlist_tracks: filters podcasts, null items, and empty local files
                   is_local: true,
                   name: 'Acoustic Demo',
                   artists: [{ name: 'Local Artist' }],
-                  duration_ms: 125500, // 125.5 -> rounds to 126
+                  duration_ms: 125500,
                 },
               },
             ],
@@ -671,7 +1229,7 @@ test('fetch_playlist_tracks: filters podcasts, null items, and empty local files
       requestId: 'req_tr_1',
       playlistId: 'pl_mixed',
     });
-    await flushMicrotasks();
+    await flushMicrotasks(20);
 
     const progressMsgs = env.postedMessages.filter((m) => m.type === 'import_tracks_progress');
     assert.deepStrictEqual(progressMsgs, [
@@ -715,7 +1273,7 @@ test('fetch_playlist_tracks: filters podcasts, null items, and empty local files
   }
 });
 
-test('Liked Songs pagination: paginates /v1/me/tracks across multiple pages and emits progress per page', async () => {
+test('Liked Songs pagination (REST): paginates /v1/me/tracks across multiple pages and emits progress per page', async () => {
   const env = createSpotifyVmEnv({
     hostname: 'open.spotify.com',
     sessionJson: {
@@ -765,7 +1323,7 @@ test('Liked Songs pagination: paginates /v1/me/tracks across multiple pages and 
       requestId: 'req_liked',
       playlistId: SPOTIFY_LIKED_SONGS_ID,
     });
-    await flushMicrotasks();
+    await flushMicrotasks(20);
 
     const progressMsgs = env.postedMessages.filter((m) => m.type === 'import_tracks_progress');
     assert.deepStrictEqual(progressMsgs, [
@@ -783,8 +1341,7 @@ test('Liked Songs pagination: paginates /v1/me/tracks across multiple pages and 
   }
 });
 
-test('HTTP 429 Retry-After: caps delay at 10s, retries up to 2 times, succeeds on recovery, and emits RATE_LIMITED if exhausted', async () => {
-  // Part A: Recovers on 3rd attempt (after 2 retries) and caps Retry-After: 120 -> 10000ms
+test('HTTP 429 Retry-After: caps delay at 10s, retries up to 2 times, succeeds on recovery, and emits RATE_LIMITED with safe diagnostic if exhausted', async () => {
   const recordedDelays = [];
   let attempt = 0;
   const recoverEnv = createSpotifyVmEnv({
@@ -832,7 +1389,7 @@ test('HTTP 429 Retry-After: caps delay at 10s, retries up to 2 times, succeeds o
       requestId: 'req_429_ok',
       playlistId: SPOTIFY_LIKED_SONGS_ID,
     });
-    await flushMicrotasks(15);
+    await flushMicrotasks(20);
 
     assert.deepStrictEqual(recordedDelays, [2000, 10000]);
     const resultMsg = recoverEnv.postedMessages.find((m) => m.type === 'import_tracks_result');
@@ -843,18 +1400,18 @@ test('HTTP 429 Retry-After: caps delay at 10s, retries up to 2 times, succeeds o
     recoverEnv.cleanup();
   }
 
-  // Part B: Exhausts 2 retries (3 consecutive 429s) -> emits RATE_LIMITED
   let failAttempts = 0;
+  const secretTok = 'SECRET_SHOULD_NOT_APPEAR_IN_DIAG';
   const failEnv = createSpotifyVmEnv({
     hostname: 'open.spotify.com',
     sessionJson: {
-      accessToken: 'tok_429_fail',
+      accessToken: secretTok,
       accessTokenExpirationTimestampMs: Date.now() + 3600_000,
       isAnonymous: false,
     },
     fetchImpl: async () => {
       failAttempts += 1;
-      return makeMockResponse({ status: 429, headers: { 'Retry-After': '0' }, json: {} });
+      return makeMockResponse({ status: 429, headers: { 'Retry-After': '30' }, json: {} });
     },
   });
 
@@ -866,20 +1423,21 @@ test('HTTP 429 Retry-After: caps delay at 10s, retries up to 2 times, succeeds o
       requestId: 'req_429_fail',
       playlistId: SPOTIFY_LIKED_SONGS_ID,
     });
-    await flushMicrotasks(15);
+    await flushMicrotasks(20);
 
     assert.strictEqual(failAttempts, 3, 'Should attempt initial call + 2 retries');
     const errMsg = failEnv.postedMessages.find((m) => m.type === 'import_error');
     assert.ok(errMsg);
     assert.strictEqual(errMsg.requestId, 'req_429_fail');
     assert.strictEqual(errMsg.code, 'RATE_LIMITED');
+    assert.match(errMsg.message, /\[429 \/v1\/me\/tracks retry-after=30s\]/);
+    assert.strictEqual(errMsg.message.includes(secretTok), false);
   } finally {
     failEnv.cleanup();
   }
 });
 
 test('HTTP 401 AUTH_EXPIRED: refreshes token once when available, and emits AUTH_EXPIRED when session is dead', async () => {
-  // Case A: 401 followed by successful refresh via /get_access_token
   let playlistCalls = 0;
   const refreshEnv = createSpotifyVmEnv({
     hostname: 'open.spotify.com',
@@ -918,7 +1476,7 @@ test('HTTP 401 AUTH_EXPIRED: refreshes token once when available, and emits AUTH
     refreshEnv.inject();
     await flushMicrotasks();
     refreshEnv.sendHost({ type: 'list_playlists', requestId: 'req_401_refresh' });
-    await flushMicrotasks();
+    await flushMicrotasks(20);
 
     assert.strictEqual(playlistCalls, 2);
     const resMsg = refreshEnv.postedMessages.find((m) => m.type === 'import_playlists_result');
@@ -928,7 +1486,6 @@ test('HTTP 401 AUTH_EXPIRED: refreshes token once when available, and emits AUTH
     refreshEnv.cleanup();
   }
 
-  // Case B: 401 and /get_access_token reports anonymous -> emits AUTH_EXPIRED
   const expiredEnv = createSpotifyVmEnv({
     hostname: 'open.spotify.com',
     sessionJson: {
@@ -949,7 +1506,7 @@ test('HTTP 401 AUTH_EXPIRED: refreshes token once when available, and emits AUTH
     expiredEnv.inject();
     await flushMicrotasks();
     expiredEnv.sendHost({ type: 'list_playlists', requestId: 'req_401_dead' });
-    await flushMicrotasks();
+    await flushMicrotasks(20);
 
     const errMsg = expiredEnv.postedMessages.find((m) => m.type === 'import_error');
     assert.ok(errMsg);
@@ -1008,7 +1565,6 @@ test('cancel_request: stops mid-pagination immediately and never emits import_tr
     await flushMicrotasks(4);
     assert.strictEqual(typeof page1Resolve, 'function');
 
-    // Cancel while page 1 fetch is in-flight
     env.sendHost({ type: 'cancel_request', requestId: 'req_cancel_mid' });
     page1Resolve();
     await flushMicrotasks();
@@ -1033,6 +1589,7 @@ test('cancel_request during HTTP 429 Retry-After sleep aborts immediately withou
   let fetchedCount = 0;
   const env = createSpotifyVmEnv({
     hostname: 'open.spotify.com',
+    fastTimeouts: false,
     sessionJson: {
       accessToken: 'tok_cancel_sleep',
       accessTokenExpirationTimestampMs: Date.now() + 3600_000,
