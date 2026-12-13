@@ -25,6 +25,16 @@ const BASE_ALLOWED_HOSTS = [
   'inv.nadeko.net',
 ];
 
+const IMPORT_AUTH_HOSTS = [
+  'accounts.spotify.com',
+  'open.spotify.com',
+  'api.spotify.com',
+  'api-partner.spotify.com',
+  'challenge.spotify.com',
+  'login5.spotify.com',
+  'www.spotify.com',
+];
+
 function resolveLocalModule(fromFile, request) {
   if (!request.startsWith('.')) {
     throw new Error(`Import externo não permitido no bundle de extensão: "${request}" em ${fromFile}`);
@@ -173,6 +183,7 @@ function main() {
     entry: './bundle.js',
     sha256,
     allowedHosts: extractFallbackHosts(),
+    importAuthHosts: [...IMPORT_AUTH_HOSTS],
     syncRules: {
       mediaIdPattern: '^[a-zA-Z0-9_-]{11}$',
       directLinkHosts: [

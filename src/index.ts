@@ -37,6 +37,7 @@ import {
   createFallbackInstancesAudioStrategy,
   createInnerTubeAudioStrategy,
 } from './use-cases/extractAudioStream';
+import { createExternalImportUseCases } from './use-cases/externalImport';
 import { createRadioAndRelatedUseCases } from './use-cases/radioAndRelated';
 import {
   createSearchArtistsUseCase,
@@ -136,6 +137,8 @@ export function createDefaultMediaProvider(hooks?: MediaProviderHooks): MediaPro
     hooks,
   });
 
+  const externalImport = createExternalImportUseCases();
+
   return {
     id: 'default-media-provider',
     extractDirectMediaId,
@@ -160,5 +163,7 @@ export function createDefaultMediaProvider(hooks?: MediaProviderHooks): MediaPro
     getAlbumDetail: artistAndAlbum.getAlbumDetail,
     getArtistProfile: artistAndAlbum.getArtistProfile,
     clearArtistAndAlbumCaches: artistAndAlbum.clearArtistAndAlbumCaches,
+    getExternalImportSources: externalImport.getExternalImportSources,
+    getExternalImportScript: externalImport.getExternalImportScript,
   };
 }

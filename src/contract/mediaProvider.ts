@@ -168,6 +168,38 @@ export interface ReconciledStreamMetadata {
   titleChanged: boolean;
 }
 
+export interface ExternalImportSource {
+  id: string;
+  name: string;
+  description?: string;
+  loginUrl: string;
+  readyUrlPrefixes: string[];
+  userAgent?: string;
+}
+
+export interface ExternalPlaylistSummary {
+  id: string;
+  name: string;
+  description?: string | null;
+  trackCount: number;
+  coverUrl?: string | null;
+  isLikedSongs?: boolean;
+}
+
+export interface ExternalTrackCandidate {
+  title: string;
+  artist: string;
+  artists?: string[];
+  album?: string;
+  durationSec?: number;
+  isrc?: string;
+}
+
+export interface ExternalImportScriptPayload {
+  sourceId: string;
+  scriptCode: string;
+}
+
 export interface MediaProvider {
   readonly id: string;
   extractDirectMediaId(input: string): string | null;
@@ -222,6 +254,8 @@ export interface MediaProvider {
     fallbackMeta?: Partial<ArtistAlbumSummary> & { artist?: string }
   ): Promise<AlbumDetail>;
   clearArtistAndAlbumCaches(): void;
+  getExternalImportSources?(): Promise<ExternalImportSource[]>;
+  getExternalImportScript?(sourceId: string): Promise<ExternalImportScriptPayload | null>;
 }
 
 export interface MediaProviderHooks {
