@@ -2440,3 +2440,229 @@ test('Legitimately empty playlist (totalCount: 0, items: [], limit !== 0) return
     env.cleanup();
   }
 });
+
+test('Android regression (v1.0.31): ignores fetchPlaylistMetadata with 30 stub TrackResponseWrapper items (no name) and waits for fetchPlaylistContents without hitting REST', async () => {
+  const HASH_META_STUBS = '5'.repeat(64);
+  const HASH_CONTENTS = '6'.repeat(64);
+  const restCalls = [];
+  const pfOpsCalled = [];
+
+  const stubItems = Array.from({ length: 30 }, (_, idx) => ({
+    itemV2: {
+      __typename: 'TrackResponseWrapper',
+      data: {
+        __typename: 'Track',
+        uri: `spotify:track:stub_${idx}`,
+      },
+    },
+  }));
+
+  const env = createSpotifyVmEnv({
+    hostname: 'open.spotify.com',
+    fastTimeouts: false,
+    sessionJson: {
+      accessToken: 'tok_android_stub',
+      accessTokenExpirationTimestampMs: Date.now() + 3600_000,
+      isAnonymous: false,
+    },
+    querySelectorImpl: (sel) => {
+      if (sel === 'a[href="/playlist/pl_reggaeton_real"]') {
+        return {
+          click() {
+            env.window.location.pathname = '/playlist/pl_reggaeton_real';
+            // 1. SPA fires fetchPlaylistMetadata first with 30 stub TrackResponseWrapper items (no name/artists)
+            setTimeout(() => {
+              void env.window.fetch('https://api-partner.spotify.com/pathfinder/v2/query', {
+                method: 'POST',
+                headers: { Authorization: 'Bearer tok_android_stub', 'client-token': 'ct_android_stub' },
+                body: JSON.stringify({
+                  operationName: 'fetchPlaylistMetadata',
+                  variables: { uri: 'spotify:playlist:pl_reggaeton_real', offset: 0, limit: 30 },
+                  extensions: { persistedQuery: { version: 1, sha256Hash: HASH_META_STUBS } },
+                }),
+              });
+            }, 10);
+
+            // 2. SPA fires fetchPlaylistContents shortly after with complete track objects
+            setTimeout(() => {
+              void env.window.fetch('https://api-partner.spotify.com/pathfinder/v2/query', {
+                method: 'POST',
+                headers: { Authorization: 'Bearer tok_android_stub', 'client-token': 'ct_android_stub' },
+                body: JSON.stringify({
+                  operationName: 'fetchPlaylistContents',
+                  variables: { uri: 'spotify:playlist:pl_reggaeton_real', offset: 0, limit: 25 },
+                  extensions: { persistedQuery: { version: 1, sha256Hash: HASH_CONTENTS } },
+                }),
+              });
+            }, 60);
+          },
+        };
+      }
+      return null;
+    },
+    historyImpl: { pushState: () => {} },
+    dispatchEventImpl: () => {},
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.startsWith('https://api.spotify.com/')) {
+        restCalls.push(u);
+        return makeMockResponse({ status: 429, headers: { 'Retry-After': '16' }, json: {} });
+      }
+      if (u === 'https://api-partner.spotify.com/pathfinder/v2/query') {
+        const body = JSON.parse(init.body);
+        pfOpsCalled.push({ op: body.operationName, uri: body.variables?.uri });
+        if (body.operationName === 'fetchPlaylistMetadata') {
+          return makeMockResponse({
+            status: 200,
+            json: {
+              data: {
+                playlistV2: {
+                  uri: 'spotify:playlist:pl_reggaeton_real',
+                  content: { totalCount: 30, items: stubItems },
+                },
+              },
+            },
+          });
+        }
+        if (body.operationName === 'fetchPlaylistContents') {
+          if (body.variables?.uri === 'spotify:playlist:pl_reggaeton_real') {
+            return makeMockResponse({
+              status: 200,
+              json: {
+                data: {
+                  playlistV2: {
+                    uri: 'spotify:playlist:pl_reggaeton_real',
+                    content: {
+                      totalCount: 2,
+                      pagingInfo: { offset: 0, limit: 25 },
+                      items: [
+                        {
+                          itemV2: {
+                            __typename: 'TrackResponseWrapper',
+                            data: {
+                              __typename: 'Track',
+                              uri: 'spotify:track:real1',
+                              name: 'Tití Me Preguntó',
+                              trackDuration: { totalMilliseconds: 243716 },
+                              artists: { items: [{ profile: { name: 'Bad Bunny' } }] },
+                              albumOfTrack: { name: 'Un Verano Sin Ti' },
+                            },
+                          },
+                        },
+                        {
+                          itemV2: {
+                            __typename: 'TrackResponseWrapper',
+                            data: {
+                              __typename: 'Track',
+                              uri: 'spotify:track:real2',
+                              name: 'PROVENZA',
+                              trackDuration: { totalMilliseconds: 210200 },
+                              artists: { items: [{ profile: { name: 'KAROL G' } }] },
+                              albumOfTrack: { name: 'MAÑANA SERÁ BONITO' },
+                            },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            });
+          }
+          if (body.variables?.uri === 'spotify:playlist:pl_second_ok') {
+            return makeMockResponse({
+              status: 200,
+              json: {
+                data: {
+                  playlistV2: {
+                    uri: 'spotify:playlist:pl_second_ok',
+                    content: {
+                      totalCount: 1,
+                      items: [
+                        {
+                          itemV2: {
+                            __typename: 'TrackResponseWrapper',
+                            data: {
+                              __typename: 'Track',
+                              name: 'Con Calma',
+                              trackDuration: { totalMilliseconds: 193226 },
+                              artists: { items: [{ profile: { name: 'Daddy Yankee' } }, { profile: { name: 'Snow' } }] },
+                            },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            });
+          }
+        }
+      }
+      return makeMockResponse({ status: 404, json: {} });
+    },
+  });
+
+  try {
+    env.inject();
+    await flushMicrotasks();
+
+    env.sendHost({
+      type: 'fetch_playlist_tracks',
+      requestId: 'req_android_1',
+      playlistId: 'pl_reggaeton_real',
+    });
+
+    for (let i = 0; i < 25; i += 1) {
+      if (env.postedMessages.some((m) => m.requestId === 'req_android_1' && (m.type === 'import_tracks_result' || m.type === 'import_error'))) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    assert.strictEqual(restCalls.length, 0, 'Must never fall back to REST /v1 when fetchPlaylistContents arrives');
+    const res1 = env.postedMessages.find((m) => m.type === 'import_tracks_result' && m.requestId === 'req_android_1');
+    assert.ok(res1, 'Must capture tracks from fetchPlaylistContents after ignoring fetchPlaylistMetadata stubs');
+    assert.deepStrictEqual(res1.tracks, [
+      {
+        title: 'Tití Me Preguntó',
+        artist: 'Bad Bunny',
+        artists: ['Bad Bunny'],
+        album: 'Un Verano Sin Ti',
+        durationSec: 244,
+      },
+      {
+        title: 'PROVENZA',
+        artist: 'KAROL G',
+        artists: ['KAROL G'],
+        album: 'MAÑANA SERÁ BONITO',
+        durationSec: 210,
+      },
+    ]);
+
+    // 2nd playlist must reuse fetchPlaylistContents (never fetchPlaylistMetadata)
+    env.sendHost({
+      type: 'fetch_playlist_tracks',
+      requestId: 'req_android_2',
+      playlistId: 'pl_second_ok',
+    });
+    for (let i = 0; i < 25; i += 1) {
+      if (env.postedMessages.some((m) => m.requestId === 'req_android_2' && (m.type === 'import_tracks_result' || m.type === 'import_error'))) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    const res2 = env.postedMessages.find((m) => m.type === 'import_tracks_result' && m.requestId === 'req_android_2');
+    assert.ok(res2);
+    assert.strictEqual(res2.tracks[0].title, 'Con Calma');
+    assert.strictEqual(
+      pfOpsCalled.some((c) => c.uri === 'spotify:playlist:pl_second_ok' && c.op === 'fetchPlaylistMetadata'),
+      false,
+      'Must never reuse fetchPlaylistMetadata for subsequent playlists'
+    );
+    assert.strictEqual(restCalls.length, 0);
+  } finally {
+    env.cleanup();
+  }
+});

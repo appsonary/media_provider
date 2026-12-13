@@ -245,7 +245,7 @@ function parsePathfinderMeta(urlStr,body){
       }
     }
   }catch(_){}
-  if(op&&hash&&/^[a-f0-9]{16,128}$/i.test(hash)){
+  if(op&&hash&&/^[a-f0-9]{16,128}$/i.test(hash)&&!isMetadataOnlyOpName(op)){
     capturedHashes[op]=hash;
   }
   if(op==='libraryV3'&&vars){
@@ -254,9 +254,26 @@ function parsePathfinderMeta(urlStr,body){
   return op?{op:op,hash:hash,vars:vars}:null;
 }
 
+function isMetadataOnlyOpName(op){return Boolean(op&&/Metadata/i.test(String(op)));}
+
+function inspectObservedTrackItems(items){
+  var skipped=0,unknown=0;
+  for(var i=0;i<items.length;i+=1){
+    var c=classifyPathfinderTrack(items[i]);
+    if(c.status==='track')return {hasTrack:true,onlySkipped:false};
+    if(c.status==='skipped')skipped+=1;
+    else unknown+=1;
+  }
+  return {hasTrack:false,onlySkipped:items.length>0&&unknown===0&&skipped===items.length};
+}
+
 function isValidTrackPagePayload(items,totalCount,pfMeta){
+  if(pfMeta&&isMetadataOnlyOpName(pfMeta.op))return false;
   if(!Array.isArray(items))return false;
-  if(items.length>0)return true;
+  if(items.length>0){
+    var check=inspectObservedTrackItems(items);
+    return check.hasTrack||check.onlySkipped;
+  }
   var reqLimit=pfMeta&&pfMeta.vars&&typeof pfMeta.vars.limit==='number'?pfMeta.vars.limit:null;
   if(reqLimit===0)return false;
   return typeof totalCount==='number'&&isFinite(totalCount)&&totalCount===0;
@@ -316,7 +333,7 @@ function handleObservedSpaResponse(urlStr,pfMeta,reqBearer,data){
           op:pfMeta&&pfMeta.op?pfMeta.op:null,capturedAt:Date.now()
         };
       }
-      if(pfMeta&&pfMeta.op){
+      if(pfMeta&&pfMeta.op&&!isMetadataOnlyOpName(pfMeta.op)){
         var pHash=pfMeta.hash||capturedHashes[pfMeta.op];
         if(pHash){
           capturedHashes[pfMeta.op]=pHash;
@@ -327,10 +344,11 @@ function handleObservedSpaResponse(urlStr,pfMeta,reqBearer,data){
       }
       if(plId)wakeSpaNav(plId);
     }else if(pfMeta&&pfMeta.op){
-      // Resposta de cabeçalho/metadados (items: [] com totalCount > 0 ou limit === 0): aguardar query real de faixas
+      // Resposta de cabeçalho/metadados ou stubs sem title (ex.: fetchPlaylistMetadata): aguardar query real de faixas
       var metaReqLim=pfMeta.vars&&typeof pfMeta.vars.limit==='number'?pfMeta.vars.limit:null;
-      if(metaReqLim!==0&&(!capturedPlaylistOp||capturedPlaylistOp.op!==pfMeta.op)){
+      if(isMetadataOnlyOpName(pfMeta.op)||(metaReqLim!==0&&(!capturedPlaylistOp||capturedPlaylistOp.op!==pfMeta.op))){
         delete capturedHashes[pfMeta.op];
+        if(capturedPlaylistOp&&capturedPlaylistOp.op===pfMeta.op)capturedPlaylistOp=null;
       }else{
         deferredMetadataOps[pfMeta.op]=true;
       }
@@ -354,7 +372,7 @@ function handleObservedSpaResponse(urlStr,pfMeta,reqBearer,data){
           op:pfMeta&&pfMeta.op?pfMeta.op:null,capturedAt:Date.now()
         };
       }
-      if(pfMeta&&pfMeta.op){
+      if(pfMeta&&pfMeta.op&&!isMetadataOnlyOpName(pfMeta.op)){
         var lHash=pfMeta.hash||capturedHashes[pfMeta.op];
         if(lHash){
           capturedHashes[pfMeta.op]=lHash;
@@ -364,8 +382,9 @@ function handleObservedSpaResponse(urlStr,pfMeta,reqBearer,data){
       wakeSpaNav(LIKED_ID);
     }else if(pfMeta&&pfMeta.op){
       var likedReqLim=pfMeta.vars&&typeof pfMeta.vars.limit==='number'?pfMeta.vars.limit:null;
-      if(likedReqLim!==0&&(!capturedLikedOp||capturedLikedOp.op!==pfMeta.op)){
+      if(isMetadataOnlyOpName(pfMeta.op)||(likedReqLim!==0&&(!capturedLikedOp||capturedLikedOp.op!==pfMeta.op))){
         delete capturedHashes[pfMeta.op];
+        if(capturedLikedOp&&capturedLikedOp.op===pfMeta.op)capturedLikedOp=null;
       }else{
         deferredMetadataOps[pfMeta.op]=true;
       }
@@ -1028,7 +1047,7 @@ function getFreshCachedPlaylistPage(cacheKey){
 
 function resolvePathfinderTrackOp(isLiked){
   if(isLiked){
-    if(capturedLikedOp&&getOpHash(capturedLikedOp.op)){
+    if(capturedLikedOp&&!isMetadataOnlyOpName(capturedLikedOp.op)&&getOpHash(capturedLikedOp.op)){
       return {op:capturedLikedOp.op,templateVars:capturedLikedOp.vars};
     }
     if(getOpHash('fetchLibraryTracks')){
@@ -1036,7 +1055,7 @@ function resolvePathfinderTrackOp(isLiked){
     }
     return null;
   }
-  if(capturedPlaylistOp&&getOpHash(capturedPlaylistOp.op)){
+  if(capturedPlaylistOp&&!isMetadataOnlyOpName(capturedPlaylistOp.op)&&getOpHash(capturedPlaylistOp.op)){
     return {op:capturedPlaylistOp.op,templateVars:capturedPlaylistOp.vars};
   }
   for(var i=0;i<PLAYLIST_OPS.length;i+=1){
@@ -1311,6 +1330,18 @@ async function fetchTracksViaPathfinder(reqId,plId,isLiked){
       );
     }
     ingestPfItems(box.items);
+    if(pages===1&&rawItemsSeen>0&&tracks.length===0&&skippedNonTrack<rawItemsSeen){
+      // Operação atual retornou stubs sem title (pf-parse-empty): invalida e tenta próxima operação em PLAYLIST_OPS
+      delete capturedHashes[activeOp];
+      if(!isLiked&&capturedPlaylistOp&&capturedPlaylistOp.op===activeOp)capturedPlaylistOp=null;
+      if(isLiked&&capturedLikedOp&&capturedLikedOp.op===activeOp)capturedLikedOp=null;
+      var parseAlt=resolvePathfinderTrackOp(isLiked);
+      if(parseAlt&&parseAlt.op!==activeOp){
+        rawItemsSeen=0;skippedNonTrack=0;firstUnparsedSample=null;
+        activeOp=parseAlt.op;templateVars=parseAlt.templateVars;pages=0;continue;
+      }
+      validateExtractedTracks();
+    }
     emitProg();
     if(box.items.length===0)break;
     offset+=box.items.length;
