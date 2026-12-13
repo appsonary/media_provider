@@ -2,11 +2,11 @@
   "schemaVersion": 1,
   "id": "sonary-ytm-provider",
   "name": "Sonary Media Provider",
-  "version": "1.0.31",
+  "version": "1.0.32",
   "description": "Fonte de músicas para busca, catálogo, rádio e reprodução online no Sonary.",
   "repo": "https://github.com/appsonary/media_provider",
   "entry": "./bundle.js",
-  "sha256": "e492a0817b669220bcf22a6215fafc984303522c0720d25ae69eef86e8feacad",
+  "sha256": "a4648db0802505a1ac3e46328108a6ee59323bfb7182c9db33036d1938d3f298",
   "allowedHosts": [
     "www.youtube.com",
     "music.youtube.com",

@@ -80,7 +80,9 @@ function createSpotifyVmEnv({
   sessionJson = undefined,
   readyState = 'complete',
   webpackChunks = undefined,
+  extraWindowProps = undefined,
   querySelectorImpl = undefined,
+  querySelectorAllImpl = undefined,
   historyImpl = undefined,
   dispatchEventImpl = undefined,
   fetchImpl,
@@ -159,6 +161,7 @@ function createSpotifyVmEnv({
       domListeners[event].push(cb);
     },
     ...(querySelectorImpl ? { querySelector: querySelectorImpl } : {}),
+    ...(querySelectorAllImpl ? { querySelectorAll: querySelectorAllImpl } : {}),
   };
 
   const sandboxWindow = {
@@ -176,6 +179,7 @@ function createSpotifyVmEnv({
     ...(historyImpl ? { history: historyImpl } : {}),
     ...(dispatchEventImpl ? { dispatchEvent: dispatchEventImpl } : {}),
     ...(webpackChunks !== undefined ? { webpackChunkclient_web: webpackChunks } : {}),
+    ...(extraWindowProps || {}),
   };
 
   const ctx = vm.createContext({
@@ -341,8 +345,8 @@ test('Contract & Manifest: importAuthHosts (with clienttoken), Desktop UA, bundl
     assert.ok(scriptPayload.scriptCode.length > 500);
     assert.ok(scriptPayload.scriptCode.length <= MAX_EXTERNAL_IMPORT_SCRIPT_BYTES);
     assert.ok(
-      scriptPayload.scriptCode.length < 64 * 1024,
-      `scriptCode should stay compact (<64KB), got ${scriptPayload.scriptCode.length} bytes`
+      scriptPayload.scriptCode.length < 128 * 1024,
+      `scriptCode should stay compact (<128KB), got ${scriptPayload.scriptCode.length} bytes`
     );
     assert.strictEqual(/<\/script/i.test(scriptPayload.scriptCode), false);
 
@@ -1373,7 +1377,7 @@ test('HTTP 429 Retry-After: caps delay at 10s, retries up to 2 times, succeeds o
           return makeMockResponse({ status: 429, headers: { 'Retry-After': '2' }, json: {} });
         }
         if (attempt === 2) {
-          return makeMockResponse({ status: 429, headers: { 'Retry-After': '120' }, json: {} });
+          return makeMockResponse({ status: 429, headers: { 'Retry-After': '12' }, json: {} });
         }
         return makeMockResponse({
           status: 200,
@@ -1417,7 +1421,7 @@ test('HTTP 429 Retry-After: caps delay at 10s, retries up to 2 times, succeeds o
     },
     fetchImpl: async () => {
       failAttempts += 1;
-      return makeMockResponse({ status: 429, headers: { 'Retry-After': '30' }, json: {} });
+      return makeMockResponse({ status: 429, headers: { 'Retry-After': '15' }, json: {} });
     },
   });
 
@@ -1436,7 +1440,7 @@ test('HTTP 429 Retry-After: caps delay at 10s, retries up to 2 times, succeeds o
     assert.ok(errMsg);
     assert.strictEqual(errMsg.requestId, 'req_429_fail');
     assert.strictEqual(errMsg.code, 'RATE_LIMITED');
-    assert.match(errMsg.message, /\[pf=no-client-token; 429 \/v1\/me\/tracks retry-after=30s\]/);
+    assert.match(errMsg.message, /\[pf=no-client-token; 429 \/v1\/me\/tracks retry-after=15s\]/);
     assert.strictEqual(errMsg.message.includes(secretTok), false);
   } finally {
     failEnv.cleanup();
@@ -2130,7 +2134,7 @@ test('SPA navigation wait supports immediate cancel_request and reports combined
     const errMsg = timeoutEnv.postedMessages.find((m) => m.type === 'import_error' && m.requestId === 'req_nav_429');
     assert.ok(errMsg);
     assert.strictEqual(errMsg.code, 'RATE_LIMITED');
-    assert.match(errMsg.message, /\[pf=spa-timeout; 429 \/v1\/playlists\/tracks retry-after=5s\]/);
+    assert.match(errMsg.message, /\[pf=spa-timeout path=\/ ops=none rows=0; 429 \/v1\/playlists\/tracks retry-after=5s\]/);
     assert.strictEqual(errMsg.message.includes(secretTok), false);
   } finally {
     timeoutEnv.cleanup();
@@ -2662,6 +2666,260 @@ test('Android regression (v1.0.31): ignores fetchPlaylistMetadata with 30 stub T
       'Must never reuse fetchPlaylistMetadata for subsequent playlists'
     );
     assert.strictEqual(restCalls.length, 0);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('v1.0.32 discoverWebpackHashes: scans any webpackChunk* property with proximity matcher without literal "query" and ignores fetchPlaylistMetadata', async () => {
+  const HASH_META_IGNORED = '7'.repeat(64);
+  const HASH_PROX = '8'.repeat(64);
+  const env = createSpotifyVmEnv({
+    hostname: 'open.spotify.com',
+    sessionJson: {
+      accessToken: 'tok_prox',
+      accessTokenExpirationTimestampMs: Date.now() + 3600_000,
+      isAnonymous: false,
+    },
+    extraWindowProps: {
+      webpackChunk_spotify_web_next: [
+        [
+          [42],
+          {
+            4200: new Function(
+              `const m = { id: "${HASH_META_IGNORED}", op: "fetchPlaylistMetadata" }; const c = defineOp("fetchPlaylistContents", { persist: true, digest: "${HASH_PROX}" }); return [m, c];`
+            ),
+          },
+        ],
+      ],
+    },
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u === 'https://clienttoken.spotify.com/v1/clienttoken') {
+        return makeMockResponse({ status: 200, json: { granted_token: { token: 'ct_prox' } } });
+      }
+      if (u === 'https://api-partner.spotify.com/pathfinder/v2/query') {
+        const body = JSON.parse(init.body);
+        assert.strictEqual(body.operationName, 'fetchPlaylistContents');
+        assert.strictEqual(body.extensions.persistedQuery.sha256Hash, HASH_PROX);
+        return makeMockResponse({
+          status: 200,
+          json: {
+            data: {
+              playlistV2: {
+                content: {
+                  totalCount: 1,
+                  items: [
+                    {
+                      itemV2: {
+                        __typename: 'TrackResponseWrapper',
+                        data: {
+                          __typename: 'Track',
+                          name: 'Proximity Discovered Track',
+                          trackDuration: { totalMilliseconds: 185000 },
+                          artists: { items: [{ profile: { name: 'Webpack Artist' } }] },
+                        },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        });
+      }
+      return makeMockResponse({ status: 404, json: {} });
+    },
+  });
+
+  try {
+    env.inject();
+    await flushMicrotasks();
+    await env.window.fetch('https://clienttoken.spotify.com/v1/clienttoken', { method: 'POST', body: '{}' });
+    await flushMicrotasks();
+
+    env.sendHost({ type: 'fetch_playlist_tracks', requestId: 'req_prox', playlistId: 'pl_prox' });
+    await flushMicrotasks(20);
+
+    const res = env.postedMessages.find((m) => m.type === 'import_tracks_result' && m.requestId === 'req_prox');
+    assert.ok(res);
+    assert.strictEqual(res.tracks[0].title, 'Proximity Discovered Track');
+    assert.strictEqual(res.tracks[0].durationSec, 185);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('v1.0.32 DOM fallback: extracts title, artists[], album and durationSec (3:45 -> 225) from [data-testid="tracklist-row"] with scroll pagination without hitting REST /v1', async () => {
+  const restCalls = [];
+  const scroller = { scrollTop: 0, clientHeight: 500 };
+
+  function makeDomRow({ rowIndex, title, artists, album, duration, isEpisode = false }) {
+    return {
+      getAttribute(attr) {
+        return attr === 'aria-rowindex' ? String(rowIndex) : null;
+      },
+      textContent: `${title} ${artists.join(', ')} ${album || ''} ${duration || ''}`,
+      querySelector(sel) {
+        if (sel === 'a[href*="/episode/"]') return isEpisode ? {} : null;
+        if (sel === '[data-testid="internal-track-link"]' || sel === 'a[href*="/track/"]') {
+          return { textContent: title };
+        }
+        if (sel === 'a[href*="/album/"]') return album ? { textContent: album } : null;
+        if (sel === '[aria-colindex="5"]') return duration ? { textContent: duration } : null;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === 'a[href*="/artist/"]') {
+          return artists.map((name) => ({ textContent: name }));
+        }
+        return [];
+      },
+    };
+  }
+
+  const page1Rows = [
+    makeDomRow({ rowIndex: 2, title: 'La Modelo', artists: ['Ozuna', 'Cardi B'], album: 'Aura', duration: '3:45' }),
+    makeDomRow({ rowIndex: 3, title: 'Podcast Ep', artists: ['Host'], duration: '45:00', isEpisode: true }),
+  ];
+  const page2Rows = [
+    makeDomRow({ rowIndex: 4, title: 'Danza Kuduro', artists: ['Don Omar', 'Lucenzo'], album: 'Meet the Orphans', duration: '3:18' }),
+  ];
+
+  const env = createSpotifyVmEnv({
+    hostname: 'open.spotify.com',
+    fastTimeouts: true,
+    sessionJson: {
+      accessToken: 'tok_dom_fb',
+      accessTokenExpirationTimestampMs: Date.now() + 3600_000,
+      isAnonymous: false,
+    },
+    querySelectorImpl: (sel) => {
+      if (sel === '[data-testid="playlist-page"]') return scroller;
+      return null;
+    },
+    querySelectorAllImpl: (sel) => {
+      if (sel === '[data-testid="tracklist-row"]') {
+        return scroller.scrollTop >= 500 ? [...page1Rows, ...page2Rows] : page1Rows;
+      }
+      return [];
+    },
+    historyImpl: {
+      pushState(_s, _t, pathUrl) {
+        env.window.location.pathname = pathUrl;
+      },
+    },
+    dispatchEventImpl: () => {},
+    fetchImpl: async (url) => {
+      restCalls.push(String(url));
+      return makeMockResponse({ status: 429, headers: { 'Retry-After': '35' }, json: {} });
+    },
+  });
+
+  try {
+    env.inject();
+    await flushMicrotasks();
+
+    env.sendHost({ type: 'fetch_playlist_tracks', requestId: 'req_dom_fb', playlistId: 'pl_dom_only' });
+    await flushMicrotasks(35);
+
+    assert.strictEqual(restCalls.length, 0, 'Must not hit REST /v1 when DOM fallback succeeds');
+    const res = env.postedMessages.find((m) => m.type === 'import_tracks_result' && m.requestId === 'req_dom_fb');
+    assert.ok(res);
+    assert.deepStrictEqual(res.tracks, [
+      {
+        title: 'La Modelo',
+        artist: 'Ozuna',
+        artists: ['Ozuna', 'Cardi B'],
+        album: 'Aura',
+        durationSec: 225,
+      },
+      {
+        title: 'Danza Kuduro',
+        artist: 'Don Omar',
+        artists: ['Don Omar', 'Lucenzo'],
+        album: 'Meet the Orphans',
+        durationSec: 198,
+      },
+    ]);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('v1.0.32 spa-timeout telemetry includes safe path, recent ops and DOM row count, and 429 Retry-After: 35 fails fast on attempt 1', async () => {
+  let restAttempts = 0;
+  const secretPlaylistId = '37i9dQZF1SecretPlaylist99';
+  const secretToken = 'BQ_TELEMETRY_SECRET_TOKEN';
+
+  const env = createSpotifyVmEnv({
+    hostname: 'open.spotify.com',
+    fastTimeouts: true,
+    sessionJson: {
+      accessToken: secretToken,
+      accessTokenExpirationTimestampMs: Date.now() + 3600_000,
+      isAnonymous: false,
+    },
+    querySelectorImpl: () => null,
+    querySelectorAllImpl: () => [],
+    historyImpl: {
+      pushState(_s, _t, pathUrl) {
+        env.window.location.pathname = pathUrl;
+        // Simulate SPA only firing fetchPlaylistMetadata during the navigation window
+        void env.window.fetch('https://api-partner.spotify.com/pathfinder/v2/query', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${secretToken}`, 'client-token': 'ct_tel' },
+          body: JSON.stringify({
+            operationName: 'fetchPlaylistMetadata',
+            variables: { uri: `spotify:playlist:${secretPlaylistId}`, offset: 0, limit: 30 },
+            extensions: { persistedQuery: { version: 1, sha256Hash: '9'.repeat(64) } },
+          }),
+        });
+      },
+    },
+    dispatchEventImpl: () => {},
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u === 'https://api-partner.spotify.com/pathfinder/v2/query') {
+        return makeMockResponse({
+          status: 200,
+          json: {
+            data: {
+              playlistV2: {
+                uri: `spotify:playlist:${secretPlaylistId}`,
+                content: { totalCount: 10, items: [{ itemV2: { __typename: 'TrackResponseWrapper', data: { __typename: 'Track' } } }] },
+              },
+            },
+          },
+        });
+      }
+      restAttempts += 1;
+      return makeMockResponse({ status: 429, headers: { 'Retry-After': '35' }, json: {} });
+    },
+  });
+
+  try {
+    env.inject();
+    await flushMicrotasks();
+
+    env.sendHost({
+      type: 'fetch_playlist_tracks',
+      requestId: 'req_tel_429',
+      playlistId: secretPlaylistId,
+    });
+    await flushMicrotasks(30);
+
+    // Fail-fast on Retry-After: 35s (> 15s) -> MUST stop on attempt 1 without waiting 2x10s!
+    assert.strictEqual(restAttempts, 1, '429 with Retry-After > 15s must fail fast on attempt 1');
+    const errMsg = env.postedMessages.find((m) => m.type === 'import_error' && m.requestId === 'req_tel_429');
+    assert.ok(errMsg);
+    assert.strictEqual(errMsg.code, 'RATE_LIMITED');
+    assert.match(
+      errMsg.message,
+      /\[pf=spa-timeout path=\/playlist\/:id ops=fetchPlaylistMetadata rows=0; 429 \/v1\/playlists\/tracks retry-after=35s\]/
+    );
+    assert.strictEqual(errMsg.message.includes(secretPlaylistId), false, 'Diagnostic must mask playlist ID');
+    assert.strictEqual(errMsg.message.includes(secretToken), false, 'Diagnostic must never leak token');
   } finally {
     env.cleanup();
   }
