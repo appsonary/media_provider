@@ -80,6 +80,9 @@ function createSpotifyVmEnv({
   sessionJson = undefined,
   readyState = 'complete',
   webpackChunks = undefined,
+  querySelectorImpl = undefined,
+  historyImpl = undefined,
+  dispatchEventImpl = undefined,
   fetchImpl,
   customTimers = null,
   fastTimeouts = true,
@@ -155,11 +158,13 @@ function createSpotifyVmEnv({
       if (!domListeners[event]) domListeners[event] = [];
       domListeners[event].push(cb);
     },
+    ...(querySelectorImpl ? { querySelector: querySelectorImpl } : {}),
   };
 
   const sandboxWindow = {
     location: {
       hostname,
+      pathname: '/',
       href: `https://${hostname}/`,
     },
     fetch: fetchImpl || (async () => makeMockResponse({ status: 404, json: {} })),
@@ -168,6 +173,8 @@ function createSpotifyVmEnv({
         postedMessages.push(JSON.parse(String(raw)));
       },
     },
+    ...(historyImpl ? { history: historyImpl } : {}),
+    ...(dispatchEventImpl ? { dispatchEvent: dispatchEventImpl } : {}),
     ...(webpackChunks !== undefined ? { webpackChunkclient_web: webpackChunks } : {}),
   };
 
@@ -494,7 +501,6 @@ test('Passive beforeContentLoaded interception captures Authorization, client-to
                             uri: 'spotify:playlist:pl_pf_2',
                             name: 'Privada Pathfinder',
                             description: '',
-                            content: { totalCount: 12 },
                             images: { items: [] },
                           },
                         },
@@ -580,7 +586,7 @@ test('Passive beforeContentLoaded interception captures Authorization, client-to
         id: 'pl_pf_2',
         name: 'Privada Pathfinder',
         description: null,
-        trackCount: 12,
+        trackCount: -1,
         coverUrl: null,
         isLikedSongs: false,
       },
@@ -1430,7 +1436,7 @@ test('HTTP 429 Retry-After: caps delay at 10s, retries up to 2 times, succeeds o
     assert.ok(errMsg);
     assert.strictEqual(errMsg.requestId, 'req_429_fail');
     assert.strictEqual(errMsg.code, 'RATE_LIMITED');
-    assert.match(errMsg.message, /\[429 \/v1\/me\/tracks retry-after=30s\]/);
+    assert.match(errMsg.message, /\[pf=no-client-token; 429 \/v1\/me\/tracks retry-after=30s\]/);
     assert.strictEqual(errMsg.message.includes(secretTok), false);
   } finally {
     failEnv.cleanup();
@@ -1625,5 +1631,508 @@ test('cancel_request during HTTP 429 Retry-After sleep aborts immediately withou
     );
   } finally {
     env.cleanup();
+  }
+});
+
+test('SPA soft-navigation (DOM click) captures fetchPlaylistWithGatedEntityRelations passively, paginates page 2, and reuses hash on 2nd playlist without navigating again', async () => {
+  const HASH_GATED = 'd'.repeat(64);
+  const clickedSelectors = [];
+  const pushedPaths = [];
+  const restCalls = [];
+  const pfCalls = [];
+  const secretBearer = 'BQ_SPA_NAV_SECRET';
+  const secretClient = 'CT_SPA_NAV_SECRET';
+
+  const env = createSpotifyVmEnv({
+    hostname: 'open.spotify.com',
+    sessionJson: {
+      accessToken: secretBearer,
+      accessTokenExpirationTimestampMs: Date.now() + 3600_000,
+      isAnonymous: false,
+    },
+    querySelectorImpl: (sel) => {
+      if (sel === 'a[href="/playlist/pl_nav_1"]') {
+        return {
+          click() {
+            clickedSelectors.push(sel);
+            env.window.location.pathname = '/playlist/pl_nav_1';
+            // Simulate Spotify SPA loading playlist page 0 via fetchPlaylistWithGatedEntityRelations
+            setImmediate(() => {
+              void env.window.fetch('https://api-partner.spotify.com/pathfinder/v2/query', {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${secretBearer}`,
+                  'client-token': secretClient,
+                  'app-platform': 'WebPlayer',
+                },
+                body: JSON.stringify({
+                  operationName: 'fetchPlaylistWithGatedEntityRelations',
+                  variables: {
+                    uri: 'spotify:playlist:pl_nav_1',
+                    offset: 0,
+                    limit: 25,
+                    enableWatchFeedEntrypoint: false,
+                  },
+                  extensions: { persistedQuery: { version: 1, sha256Hash: HASH_GATED } },
+                }),
+              });
+            });
+          },
+        };
+      }
+      return null;
+    },
+    historyImpl: {
+      pushState(_s, _t, pathUrl) {
+        pushedPaths.push(pathUrl);
+      },
+    },
+    dispatchEventImpl: () => {},
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.startsWith('https://api.spotify.com/')) {
+        restCalls.push(u);
+        return makeMockResponse({ status: 429, headers: { 'Retry-After': '5' }, json: {} });
+      }
+      if (u === 'https://api-partner.spotify.com/pathfinder/v2/query') {
+        const body = JSON.parse(init.body);
+        pfCalls.push({ op: body.operationName, hash: body.extensions.persistedQuery.sha256Hash, vars: body.variables });
+        if (body.variables.uri === 'spotify:playlist:pl_nav_1' && body.variables.offset === 0) {
+          return makeMockResponse({
+            status: 200,
+            json: {
+              data: {
+                playlistV2: {
+                  uri: 'spotify:playlist:pl_nav_1',
+                  content: {
+                    totalCount: 3,
+                    pagingInfo: { offset: 0, limit: 25 },
+                    items: [
+                      {
+                        itemV2: {
+                          __typename: 'TrackResponseWrapper',
+                          data: {
+                            __typename: 'Track',
+                            uri: 'spotify:track:s1',
+                            name: 'Track One',
+                            trackDuration: { totalMilliseconds: 180000 },
+                            artists: { items: [{ profile: { name: 'Artist 1' } }] },
+                            albumOfTrack: { name: 'Album 1' },
+                          },
+                        },
+                      },
+                      {
+                        itemV2: {
+                          __typename: 'TrackResponseWrapper',
+                          data: {
+                            __typename: 'Track',
+                            uri: 'spotify:track:s2',
+                            name: 'Track Two',
+                            trackDuration: { totalMilliseconds: 200600 },
+                            artists: { items: [{ profile: { name: 'Artist 2' } }] },
+                          },
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          });
+        }
+        if (body.variables.uri === 'spotify:playlist:pl_nav_1' && body.variables.offset === 2) {
+          return makeMockResponse({
+            status: 200,
+            json: {
+              data: {
+                playlistV2: {
+                  uri: 'spotify:playlist:pl_nav_1',
+                  content: {
+                    totalCount: 3,
+                    pagingInfo: { offset: 2, limit: 100 },
+                    items: [
+                      {
+                        itemV2: {
+                          __typename: 'TrackResponseWrapper',
+                          data: {
+                            __typename: 'Track',
+                            uri: 'spotify:track:s3',
+                            name: 'Track Three',
+                            trackDuration: { totalMilliseconds: 215400 },
+                            artists: { items: [{ profile: { name: 'Artist 3' } }] },
+                          },
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          });
+        }
+        if (body.variables.uri === 'spotify:playlist:pl_nav_2' && body.variables.offset === 0) {
+          return makeMockResponse({
+            status: 200,
+            json: {
+              data: {
+                playlistV2: {
+                  uri: 'spotify:playlist:pl_nav_2',
+                  content: {
+                    totalCount: 1,
+                    items: [
+                      {
+                        itemV2: {
+                          __typename: 'TrackResponseWrapper',
+                          data: {
+                            __typename: 'Track',
+                            uri: 'spotify:track:s4',
+                            name: 'Second Playlist Track',
+                            trackDuration: { totalMilliseconds: 195000 },
+                            artists: { items: [{ profile: { name: 'Artist 4' } }] },
+                          },
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          });
+        }
+      }
+      return makeMockResponse({ status: 404, json: {} });
+    },
+  });
+
+  try {
+    env.inject();
+    await flushMicrotasks();
+
+    // 1st playlist: no hash yet -> clicks DOM link -> captures page 0 + op/hash -> paginates page 2
+    env.sendHost({ type: 'fetch_playlist_tracks', requestId: 'req_nav_1', playlistId: 'pl_nav_1' });
+    await flushMicrotasks(25);
+
+    assert.deepStrictEqual(clickedSelectors, ['a[href="/playlist/pl_nav_1"]']);
+    assert.strictEqual(pushedPaths.length, 0);
+    assert.strictEqual(restCalls.length, 0, 'Must never hit REST /v1 when SPA Pathfinder succeeds');
+
+    const res1 = env.postedMessages.find((m) => m.type === 'import_tracks_result' && m.requestId === 'req_nav_1');
+    assert.ok(res1);
+    assert.strictEqual(res1.tracks.length, 3);
+    assert.strictEqual(res1.tracks[1].durationSec, 201);
+    assert.strictEqual(res1.tracks[2].title, 'Track Three');
+
+    // Page 0 came from SPA (1 call), page 2 from our pathfinderQuery with templateVars (1 call)
+    assert.strictEqual(pfCalls.length, 2);
+    assert.strictEqual(pfCalls[1].op, 'fetchPlaylistWithGatedEntityRelations');
+    assert.strictEqual(pfCalls[1].vars.enableWatchFeedEntrypoint, false);
+    assert.strictEqual(pfCalls[1].vars.offset, 2);
+
+    // 2nd playlist: capturedPlaylistOp is already cached -> NO DOM click and NO pushState!
+    env.sendHost({ type: 'fetch_playlist_tracks', requestId: 'req_nav_2', playlistId: 'pl_nav_2' });
+    await flushMicrotasks(25);
+
+    assert.strictEqual(clickedSelectors.length, 1, '2nd playlist must not trigger SPA click again');
+    assert.strictEqual(pushedPaths.length, 0, '2nd playlist must not trigger pushState');
+    assert.strictEqual(restCalls.length, 0);
+
+    const res2 = env.postedMessages.find((m) => m.type === 'import_tracks_result' && m.requestId === 'req_nav_2');
+    assert.ok(res2);
+    assert.deepStrictEqual(res2.tracks, [
+      {
+        title: 'Second Playlist Track',
+        artist: 'Artist 4',
+        artists: ['Artist 4'],
+        durationSec: 195,
+      },
+    ]);
+
+    const serialized = JSON.stringify(env.postedMessages);
+    assert.strictEqual(serialized.includes(secretBearer), false);
+    assert.strictEqual(serialized.includes(secretClient), false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('SPA soft-navigation (history.pushState + popstate) captures Liked Songs (/collection/tracks) via me.library.tracks and paginates page 2 without REST', async () => {
+  const HASH_LIKED_CUSTOM = 'e'.repeat(64);
+  const pushedPaths = [];
+  const dispatchedEvents = [];
+  const restCalls = [];
+
+  const env = createSpotifyVmEnv({
+    hostname: 'open.spotify.com',
+    sessionJson: {
+      accessToken: 'tok_liked_spa',
+      accessTokenExpirationTimestampMs: Date.now() + 3600_000,
+      isAnonymous: false,
+    },
+    querySelectorImpl: () => null, // Link not in virtualized sidebar -> must use pushState + popstate
+    historyImpl: {
+      pushState(_s, _t, pathUrl) {
+        pushedPaths.push(pathUrl);
+        env.window.location.pathname = pathUrl;
+      },
+    },
+    dispatchEventImpl: (ev) => {
+      dispatchedEvents.push(ev.type);
+      if (ev.type === 'popstate' && env.window.location.pathname === '/collection/tracks') {
+        setImmediate(() => {
+          void env.window.fetch('https://api-partner.spotify.com/pathfinder/v2/query', {
+            method: 'POST',
+            headers: { Authorization: 'Bearer tok_liked_spa', 'client-token': 'ct_liked_spa' },
+            body: JSON.stringify({
+              operationName: 'fetchLibraryTracks',
+              variables: { offset: 0, limit: 50 },
+              extensions: { persistedQuery: { version: 1, sha256Hash: HASH_LIKED_CUSTOM } },
+            }),
+          });
+        });
+      }
+    },
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.startsWith('https://api.spotify.com/')) {
+        restCalls.push(u);
+        return makeMockResponse({ status: 429, json: {} });
+      }
+      if (u === 'https://api-partner.spotify.com/pathfinder/v2/query') {
+        const body = JSON.parse(init.body);
+        if (body.operationName === 'fetchLibraryTracks' && body.variables.offset === 0) {
+          return makeMockResponse({
+            status: 200,
+            json: {
+              data: {
+                me: {
+                  library: {
+                    tracks: {
+                      totalCount: 2,
+                      pagingInfo: { offset: 0, limit: 50 },
+                      items: [
+                        {
+                          track: {
+                            data: {
+                              __typename: 'Track',
+                              uri: 'spotify:track:l1',
+                              name: 'Liked One',
+                              duration: { totalMilliseconds: 170000 },
+                              artists: { items: [{ profile: { name: 'Liked Artist 1' } }] },
+                            },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            },
+          });
+        }
+        if (body.operationName === 'fetchLibraryTracks' && body.variables.offset === 1) {
+          return makeMockResponse({
+            status: 200,
+            json: {
+              data: {
+                me: {
+                  library: {
+                    tracks: {
+                      totalCount: 2,
+                      pagingInfo: { offset: 1, limit: 50 },
+                      items: [
+                        {
+                          track: {
+                            data: {
+                              __typename: 'Track',
+                              uri: 'spotify:track:l2',
+                              name: 'Liked Two',
+                              duration: { totalMilliseconds: 210000 },
+                              artists: { items: [{ profile: { name: 'Liked Artist 2' } }] },
+                            },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            },
+          });
+        }
+      }
+      return makeMockResponse({ status: 404, json: {} });
+    },
+  });
+
+  try {
+    env.inject();
+    await flushMicrotasks();
+
+    env.sendHost({
+      type: 'fetch_playlist_tracks',
+      requestId: 'req_liked_spa',
+      playlistId: SPOTIFY_LIKED_SONGS_ID,
+    });
+    await flushMicrotasks(25);
+
+    assert.deepStrictEqual(pushedPaths, ['/collection/tracks']);
+    assert.deepStrictEqual(dispatchedEvents, ['popstate']);
+    assert.strictEqual(restCalls.length, 0);
+
+    const res = env.postedMessages.find((m) => m.type === 'import_tracks_result' && m.requestId === 'req_liked_spa');
+    assert.ok(res);
+    assert.strictEqual(res.tracks.length, 2);
+    assert.strictEqual(res.tracks[0].title, 'Liked One');
+    assert.strictEqual(res.tracks[1].title, 'Liked Two');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('discoverWebpackHashes supports sha256Hash appearing before operationName and fetchPlaylistWithGatedEntityRelations', async () => {
+  const REV_HASH = 'f'.repeat(64);
+  const env = createSpotifyVmEnv({
+    hostname: 'open.spotify.com',
+    sessionJson: {
+      accessToken: 'tok_rev',
+      accessTokenExpirationTimestampMs: Date.now() + 3600_000,
+      isAnonymous: false,
+    },
+    webpackChunks: [
+      [
+        [9],
+        {
+          999: new Function(
+            `return { sha256Hash: "${REV_HASH}", operationName: "fetchPlaylistWithGatedEntityRelations" };`
+          ),
+        },
+      ],
+    ],
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u === 'https://clienttoken.spotify.com/v1/clienttoken') {
+        return makeMockResponse({ status: 200, json: { granted_token: { token: 'ct_rev' } } });
+      }
+      if (u === 'https://api-partner.spotify.com/pathfinder/v2/query') {
+        const body = JSON.parse(init.body);
+        assert.strictEqual(body.operationName, 'fetchPlaylistWithGatedEntityRelations');
+        assert.strictEqual(body.extensions.persistedQuery.sha256Hash, REV_HASH);
+        return makeMockResponse({
+          status: 200,
+          json: {
+            data: {
+              playlistV2: {
+                content: {
+                  totalCount: 1,
+                  items: [
+                    {
+                      itemV2: {
+                        __typename: 'TrackResponseWrapper',
+                        data: {
+                          __typename: 'Track',
+                          name: 'Reverse Hash Track',
+                          duration: { totalMilliseconds: 150000 },
+                          artists: { items: [{ profile: { name: 'Rev Artist' } }] },
+                        },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        });
+      }
+      return makeMockResponse({ status: 404, json: {} });
+    },
+  });
+
+  try {
+    env.inject();
+    await flushMicrotasks();
+    await env.window.fetch('https://clienttoken.spotify.com/v1/clienttoken', { method: 'POST', body: '{}' });
+    await flushMicrotasks();
+
+    env.sendHost({ type: 'fetch_playlist_tracks', requestId: 'req_rev', playlistId: 'pl_rev' });
+    await flushMicrotasks(20);
+
+    const res = env.postedMessages.find((m) => m.type === 'import_tracks_result' && m.requestId === 'req_rev');
+    assert.ok(res);
+    assert.strictEqual(res.tracks[0].title, 'Reverse Hash Track');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('SPA navigation wait supports immediate cancel_request and reports combined pf+REST diagnostic when SPA times out and REST 429s', async () => {
+  // Part A: cancel_request during SPA navigation wait aborts immediately (<1s) without hitting REST
+  let restCalledOnCancel = false;
+  const cancelEnv = createSpotifyVmEnv({
+    hostname: 'open.spotify.com',
+    fastTimeouts: false,
+    sessionJson: {
+      accessToken: 'tok_nav_cancel',
+      accessTokenExpirationTimestampMs: Date.now() + 3600_000,
+      isAnonymous: false,
+    },
+    querySelectorImpl: () => null,
+    historyImpl: { pushState: () => {} },
+    dispatchEventImpl: () => {},
+    fetchImpl: async () => {
+      restCalledOnCancel = true;
+      return makeMockResponse({ status: 200, json: { total: 0, items: [] } });
+    },
+  });
+
+  try {
+    cancelEnv.inject();
+    await flushMicrotasks();
+    const t0 = Date.now();
+
+    cancelEnv.sendHost({ type: 'fetch_playlist_tracks', requestId: 'req_nav_cancel', playlistId: 'pl_slow' });
+    await flushMicrotasks(4);
+    cancelEnv.sendHost({ type: 'cancel_request', requestId: 'req_nav_cancel' });
+    await flushMicrotasks(4);
+
+    assert.ok(Date.now() - t0 < 1000, 'Cancel during SPA navigation wait must abort immediately');
+    assert.strictEqual(restCalledOnCancel, false);
+    assert.strictEqual(
+      cancelEnv.postedMessages.some((m) => m.type === 'import_tracks_result' || m.type === 'import_error'),
+      false
+    );
+  } finally {
+    cancelEnv.cleanup();
+  }
+
+  // Part B: SPA navigation times out -> falls back to REST -> REST returns 429 -> combined safe diagnostic
+  const secretTok = 'SECRET_NAV_TIMEOUT_TOK';
+  const timeoutEnv = createSpotifyVmEnv({
+    hostname: 'open.spotify.com',
+    fastTimeouts: true,
+    sessionJson: {
+      accessToken: secretTok,
+      accessTokenExpirationTimestampMs: Date.now() + 3600_000,
+      isAnonymous: false,
+    },
+    querySelectorImpl: () => null,
+    historyImpl: { pushState: () => {} },
+    dispatchEventImpl: () => {},
+    fetchImpl: async () => makeMockResponse({ status: 429, headers: { 'Retry-After': '5' }, json: {} }),
+  });
+
+  try {
+    timeoutEnv.inject();
+    await flushMicrotasks();
+
+    timeoutEnv.sendHost({ type: 'fetch_playlist_tracks', requestId: 'req_nav_429', playlistId: 'pl_429' });
+    await flushMicrotasks(25);
+
+    const errMsg = timeoutEnv.postedMessages.find((m) => m.type === 'import_error' && m.requestId === 'req_nav_429');
+    assert.ok(errMsg);
+    assert.strictEqual(errMsg.code, 'RATE_LIMITED');
+    assert.match(errMsg.message, /\[pf=spa-timeout; 429 \/v1\/playlists\/tracks retry-after=5s\]/);
+    assert.strictEqual(errMsg.message.includes(secretTok), false);
+  } finally {
+    timeoutEnv.cleanup();
   }
 });
