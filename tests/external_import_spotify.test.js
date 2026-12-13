@@ -2136,3 +2136,307 @@ test('SPA navigation wait supports immediate cancel_request and reports combined
     timeoutEnv.cleanup();
   }
 });
+
+test('SPA metadata response with items: [] and totalCount > 0 (or limit: 0) is ignored until real tracks response arrives', async () => {
+  const HASH_META = '1'.repeat(64);
+  const HASH_REAL = '2'.repeat(64);
+  const restCalls = [];
+
+  const env = createSpotifyVmEnv({
+    hostname: 'open.spotify.com',
+    fastTimeouts: false,
+    sessionJson: {
+      accessToken: 'tok_meta_guard',
+      accessTokenExpirationTimestampMs: Date.now() + 3600_000,
+      isAnonymous: false,
+    },
+    querySelectorImpl: (sel) => {
+      if (sel === 'a[href="/playlist/pl_reggaeton"]') {
+        return {
+          click() {
+            env.window.location.pathname = '/playlist/pl_reggaeton';
+            // 1. First, SPA sends metadata-only query with limit: 0 and items: [] while totalCount: 20
+            setTimeout(() => {
+              void env.window.fetch('https://api-partner.spotify.com/pathfinder/v2/query', {
+                method: 'POST',
+                headers: { Authorization: 'Bearer tok_meta_guard', 'client-token': 'ct_meta_guard' },
+                body: JSON.stringify({
+                  operationName: 'fetchPlaylist',
+                  variables: { uri: 'spotify:playlist:pl_reggaeton', offset: 0, limit: 0 },
+                  extensions: { persistedQuery: { version: 1, sha256Hash: HASH_META } },
+                }),
+              });
+            }, 10);
+
+            // 2. Later, SPA sends the real tracks query with actual items
+            setTimeout(() => {
+              void env.window.fetch('https://api-partner.spotify.com/pathfinder/v2/query', {
+                method: 'POST',
+                headers: { Authorization: 'Bearer tok_meta_guard', 'client-token': 'ct_meta_guard' },
+                body: JSON.stringify({
+                  operationName: 'fetchPlaylistContents',
+                  variables: { uri: 'spotify:playlist:pl_reggaeton', offset: 0, limit: 25 },
+                  extensions: { persistedQuery: { version: 1, sha256Hash: HASH_REAL } },
+                }),
+              });
+            }, 60);
+          },
+        };
+      }
+      return null;
+    },
+    historyImpl: { pushState: () => {} },
+    dispatchEventImpl: () => {},
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.startsWith('https://api.spotify.com/')) {
+        restCalls.push(u);
+        return makeMockResponse({ status: 429, json: {} });
+      }
+      if (u === 'https://api-partner.spotify.com/pathfinder/v2/query') {
+        const body = JSON.parse(init.body);
+        if (body.operationName === 'fetchPlaylist') {
+          return makeMockResponse({
+            status: 200,
+            json: {
+              data: {
+                playlistV2: {
+                  uri: 'spotify:playlist:pl_reggaeton',
+                  content: { totalCount: 20, items: [] },
+                },
+              },
+            },
+          });
+        }
+        if (body.operationName === 'fetchPlaylistContents') {
+          return makeMockResponse({
+            status: 200,
+            json: {
+              data: {
+                playlistV2: {
+                  uri: 'spotify:playlist:pl_reggaeton',
+                  content: {
+                    totalCount: 2,
+                    pagingInfo: { offset: 0, limit: 25 },
+                    items: [
+                      {
+                        itemV3: {
+                          __typename: 'TrackResponseWrapper',
+                          data: {
+                            __typename: 'Track',
+                            uri: 'spotify:track:reg1',
+                            name: 'Gasolina',
+                            trackDuration: { totalMilliseconds: 192600 },
+                            artists: { items: [{ profile: { name: 'Daddy Yankee' } }] },
+                            albumOfTrack: { name: 'Barrio Fino' },
+                          },
+                        },
+                      },
+                      {
+                        trackV2: {
+                          data: {
+                            __typename: 'Track',
+                            title: 'Dakiti',
+                            duration: { totalMilliseconds: 205100 },
+                            artists: [{ name: 'Bad Bunny' }, { name: 'Jhayco' }],
+                            album: { name: 'EL ÚLTIMO TOUR DEL MUNDO' },
+                          },
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          });
+        }
+      }
+      return makeMockResponse({ status: 404, json: {} });
+    },
+  });
+
+  try {
+    env.inject();
+    await flushMicrotasks();
+
+    env.sendHost({
+      type: 'fetch_playlist_tracks',
+      requestId: 'req_meta_guard',
+      playlistId: 'pl_reggaeton',
+    });
+
+    // Wait up to 400ms for the 60ms delayed real response
+    for (let i = 0; i < 25; i += 1) {
+      if (env.postedMessages.some((m) => m.type === 'import_tracks_result' || m.type === 'import_error')) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    assert.strictEqual(restCalls.length, 0);
+    const res = env.postedMessages.find((m) => m.type === 'import_tracks_result' && m.requestId === 'req_meta_guard');
+    assert.ok(res, 'Must resolve with real tracks instead of empty metadata response');
+    assert.deepStrictEqual(res.tracks, [
+      {
+        title: 'Gasolina',
+        artist: 'Daddy Yankee',
+        artists: ['Daddy Yankee'],
+        album: 'Barrio Fino',
+        durationSec: 193,
+      },
+      {
+        title: 'Dakiti',
+        artist: 'Bad Bunny',
+        artists: ['Bad Bunny', 'Jhayco'],
+        album: 'EL ÚLTIMO TOUR DEL MUNDO',
+        durationSec: 205,
+      },
+    ]);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('Pathfinder unrecognized item schema throws EXTRACTION_FAILED with safe [pf-parse-empty ...] diagnostic without leaking private data', async () => {
+  const HASH_UNKNOWN = '3'.repeat(64);
+  const privateSongTitle = 'SUPER_PRIVATE_SONG_TITLE_123';
+  const privateToken = 'BQ_PRIVATE_SCHEMA_TOKEN';
+
+  const env = createSpotifyVmEnv({
+    hostname: 'open.spotify.com',
+    sessionJson: {
+      accessToken: privateToken,
+      accessTokenExpirationTimestampMs: Date.now() + 3600_000,
+      isAnonymous: false,
+    },
+    webpackChunks: [
+      [[1], { 1: new Function(`return ["fetchPlaylist","query","${HASH_UNKNOWN}"];`) }],
+    ],
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u === 'https://clienttoken.spotify.com/v1/clienttoken') {
+        return makeMockResponse({ status: 200, json: { granted_token: { token: 'ct_schema' } } });
+      }
+      if (u === 'https://api-partner.spotify.com/pathfinder/v2/query') {
+        return makeMockResponse({
+          status: 200,
+          json: {
+            data: {
+              playlistV2: {
+                content: {
+                  totalCount: 2,
+                  items: [
+                    {
+                      uid: 'u1',
+                      unknownContainerV9: {
+                        __typename: 'PlaylistTrackV9',
+                        headline: privateSongTitle,
+                      },
+                    },
+                    {
+                      uid: 'u2',
+                      unknownContainerV9: {
+                        __typename: 'PlaylistTrackV9',
+                        headline: 'Another Secret',
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        });
+      }
+      // REST fallback also fails with 429 so we verify the combined diagnostic preserves pf-parse-empty
+      return makeMockResponse({ status: 429, headers: { 'Retry-After': '5' }, json: {} });
+    },
+  });
+
+  try {
+    env.inject();
+    await flushMicrotasks();
+    await env.window.fetch('https://clienttoken.spotify.com/v1/clienttoken', { method: 'POST', body: '{}' });
+    await flushMicrotasks();
+
+    env.sendHost({ type: 'fetch_playlist_tracks', requestId: 'req_unknown_schema', playlistId: 'pl_v9' });
+    await flushMicrotasks(25);
+
+    assert.strictEqual(
+      env.postedMessages.some((m) => m.type === 'import_tracks_result'),
+      false,
+      'Must NOT silently emit import_tracks_result with tracks: [] when items failed to parse'
+    );
+    const errMsg = env.postedMessages.find((m) => m.type === 'import_error' && m.requestId === 'req_unknown_schema');
+    assert.ok(errMsg);
+    assert.match(errMsg.message, /pf-parse-empty op=fetchPlaylist raw=2 keys=uid,unknownContainerV9 type=PlaylistTrackV9/);
+    assert.strictEqual(errMsg.message.includes(privateSongTitle), false);
+    assert.strictEqual(errMsg.message.includes(privateToken), false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('Legitimately empty playlist (totalCount: 0, items: [], limit !== 0) returns tracks: [] cleanly', async () => {
+  const HASH_EMPTY = '4'.repeat(64);
+  const env = createSpotifyVmEnv({
+    hostname: 'open.spotify.com',
+    sessionJson: {
+      accessToken: 'tok_empty_ok',
+      accessTokenExpirationTimestampMs: Date.now() + 3600_000,
+      isAnonymous: false,
+    },
+    querySelectorImpl: (sel) => {
+      if (sel === 'a[href="/playlist/pl_empty"]') {
+        return {
+          click() {
+            setImmediate(() => {
+              void env.window.fetch('https://api-partner.spotify.com/pathfinder/v2/query', {
+                method: 'POST',
+                headers: { Authorization: 'Bearer tok_empty_ok', 'client-token': 'ct_empty_ok' },
+                body: JSON.stringify({
+                  operationName: 'fetchPlaylistContents',
+                  variables: { uri: 'spotify:playlist:pl_empty', offset: 0, limit: 25 },
+                  extensions: { persistedQuery: { version: 1, sha256Hash: HASH_EMPTY } },
+                }),
+              });
+            });
+          },
+        };
+      }
+      return null;
+    },
+    historyImpl: { pushState: () => {} },
+    dispatchEventImpl: () => {},
+    fetchImpl: async (url) => {
+      if (String(url) === 'https://api-partner.spotify.com/pathfinder/v2/query') {
+        return makeMockResponse({
+          status: 200,
+          json: {
+            data: {
+              playlistV2: {
+                uri: 'spotify:playlist:pl_empty',
+                content: { totalCount: 0, pagingInfo: { offset: 0, limit: 25 }, items: [] },
+              },
+            },
+          },
+        });
+      }
+      return makeMockResponse({ status: 404, json: {} });
+    },
+  });
+
+  try {
+    env.inject();
+    await flushMicrotasks();
+
+    env.sendHost({ type: 'fetch_playlist_tracks', requestId: 'req_empty_ok', playlistId: 'pl_empty' });
+    await flushMicrotasks(20);
+
+    const res = env.postedMessages.find((m) => m.type === 'import_tracks_result' && m.requestId === 'req_empty_ok');
+    assert.ok(res);
+    assert.deepStrictEqual(res.tracks, []);
+    assert.strictEqual(env.postedMessages.some((m) => m.type === 'import_error'), false);
+  } finally {
+    env.cleanup();
+  }
+});

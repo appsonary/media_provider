@@ -56,6 +56,7 @@ var cachedLibraryV3=null;
 var cachedPlaylistPages=Object.create(null);
 var capturedPlaylistOp=null;
 var capturedLikedOp=null;
+var deferredMetadataOps=Object.create(null);
 var webpackChunkCount=0;
 var knownAnonymous=false,knownAuthDom=false,spaAuthConfirmed=false;
 var readyEmitted=false,authReqEmitted=false,pollTimer=null,graceWakeup=null;
@@ -239,6 +240,14 @@ function parsePathfinderMeta(urlStr,body){
   return op?{op:op,hash:hash,vars:vars}:null;
 }
 
+function isValidTrackPagePayload(items,totalCount,pfMeta){
+  if(!Array.isArray(items))return false;
+  if(items.length>0)return true;
+  var reqLimit=pfMeta&&pfMeta.vars&&typeof pfMeta.vars.limit==='number'?pfMeta.vars.limit:null;
+  if(reqLimit===0)return false;
+  return typeof totalCount==='number'&&isFinite(totalCount)&&totalCount===0;
+}
+
 function handleObservedSpaResponse(urlStr,pfMeta,reqBearer,data){
   if(!data||typeof data!=='object')return;
   if(urlStr.indexOf('https://clienttoken.spotify.com/')===0){
@@ -272,7 +281,7 @@ function handleObservedSpaResponse(urlStr,pfMeta,reqBearer,data){
     return;
   }
 
-  // 2. Cache passivo de qualquer operação Pathfinder que retorne playlistV2.content.items
+  // 2. Cache passivo de qualquer operação Pathfinder que retorne playlistV2.content.items válidos
   if(data.data&&data.data.playlistV2&&data.data.playlistV2.content&&Array.isArray(data.data.playlistV2.content.items)){
     var plNode=data.data.playlistV2;
     var content=plNode.content;
@@ -283,41 +292,70 @@ function handleObservedSpaResponse(urlStr,pfMeta,reqBearer,data){
       (pfMeta&&pfMeta.vars&&typeof pfMeta.vars.offset==='number'?Math.floor(pfMeta.vars.offset):0);
     var pLim=content.pagingInfo&&typeof content.pagingInfo.limit==='number'?Math.floor(content.pagingInfo.limit):
       (pfMeta&&pfMeta.vars&&typeof pfMeta.vars.limit==='number'?Math.floor(pfMeta.vars.limit):TR_LIMIT);
-    var pTot=typeof content.totalCount==='number'&&isFinite(content.totalCount)?Math.floor(content.totalCount):content.items.length;
-    if(plId&&(pOff===0||!cachedPlaylistPages[plId])){
-      cachedPlaylistPages[plId]={items:content.items,totalCount:pTot,offset:pOff,limit:pLim,capturedAt:Date.now()};
-    }
-    if(pfMeta&&pfMeta.op){
-      var pHash=pfMeta.hash||capturedHashes[pfMeta.op];
-      if(pHash){
-        capturedHashes[pfMeta.op]=pHash;
-        if(!capturedPlaylistOp||pfMeta.op==='fetchPlaylistContents'||(pfMeta.vars&&pfMeta.vars.offset!==undefined)){
-          capturedPlaylistOp={op:pfMeta.op,hash:pHash,vars:pfMeta.vars&&typeof pfMeta.vars==='object'?pfMeta.vars:null};
+    var rawPTot=typeof content.totalCount==='number'&&isFinite(content.totalCount)?Math.floor(content.totalCount):undefined;
+    if(isValidTrackPagePayload(content.items,rawPTot,pfMeta)){
+      var pTot=rawPTot!==undefined?rawPTot:content.items.length;
+      if(pfMeta&&pfMeta.op)delete deferredMetadataOps[pfMeta.op];
+      if(plId&&(pOff===0||!cachedPlaylistPages[plId])){
+        cachedPlaylistPages[plId]={
+          items:content.items,totalCount:pTot,offset:pOff,limit:pLim,
+          op:pfMeta&&pfMeta.op?pfMeta.op:null,capturedAt:Date.now()
+        };
+      }
+      if(pfMeta&&pfMeta.op){
+        var pHash=pfMeta.hash||capturedHashes[pfMeta.op];
+        if(pHash){
+          capturedHashes[pfMeta.op]=pHash;
+          if(!capturedPlaylistOp||pfMeta.op==='fetchPlaylistContents'||(pfMeta.vars&&pfMeta.vars.offset!==undefined)){
+            capturedPlaylistOp={op:pfMeta.op,hash:pHash,vars:pfMeta.vars&&typeof pfMeta.vars==='object'?pfMeta.vars:null};
+          }
         }
       }
+      if(plId)wakeSpaNav(plId);
+    }else if(pfMeta&&pfMeta.op){
+      // Resposta de cabeçalho/metadados (items: [] com totalCount > 0 ou limit === 0): aguardar query real de faixas
+      var metaReqLim=pfMeta.vars&&typeof pfMeta.vars.limit==='number'?pfMeta.vars.limit:null;
+      if(metaReqLim!==0&&(!capturedPlaylistOp||capturedPlaylistOp.op!==pfMeta.op)){
+        delete capturedHashes[pfMeta.op];
+      }else{
+        deferredMetadataOps[pfMeta.op]=true;
+      }
     }
-    if(plId)wakeSpaNav(plId);
   }
 
-  // 3. Cache passivo de qualquer operação Pathfinder que retorne me.library.tracks.items (Músicas Curtidas)
+  // 3. Cache passivo de qualquer operação Pathfinder que retorne me.library.tracks.items válidos (Músicas Curtidas)
   if(data.data&&data.data.me&&data.data.me.library&&data.data.me.library.tracks&&Array.isArray(data.data.me.library.tracks.items)){
     var ltBox=data.data.me.library.tracks;
     var lOff=ltBox.pagingInfo&&typeof ltBox.pagingInfo.offset==='number'?Math.floor(ltBox.pagingInfo.offset):
       (pfMeta&&pfMeta.vars&&typeof pfMeta.vars.offset==='number'?Math.floor(pfMeta.vars.offset):0);
     var lLim=ltBox.pagingInfo&&typeof ltBox.pagingInfo.limit==='number'?Math.floor(ltBox.pagingInfo.limit):
       (pfMeta&&pfMeta.vars&&typeof pfMeta.vars.limit==='number'?Math.floor(pfMeta.vars.limit):LIKED_LIMIT);
-    var lTot=typeof ltBox.totalCount==='number'&&isFinite(ltBox.totalCount)?Math.floor(ltBox.totalCount):ltBox.items.length;
-    if(lOff===0||!cachedPlaylistPages[LIKED_ID]){
-      cachedPlaylistPages[LIKED_ID]={items:ltBox.items,totalCount:lTot,offset:lOff,limit:lLim,capturedAt:Date.now()};
-    }
-    if(pfMeta&&pfMeta.op){
-      var lHash=pfMeta.hash||capturedHashes[pfMeta.op];
-      if(lHash){
-        capturedHashes[pfMeta.op]=lHash;
-        capturedLikedOp={op:pfMeta.op,hash:lHash,vars:pfMeta.vars&&typeof pfMeta.vars==='object'?pfMeta.vars:null};
+    var rawLTot=typeof ltBox.totalCount==='number'&&isFinite(ltBox.totalCount)?Math.floor(ltBox.totalCount):undefined;
+    if(isValidTrackPagePayload(ltBox.items,rawLTot,pfMeta)){
+      var lTot=rawLTot!==undefined?rawLTot:ltBox.items.length;
+      if(pfMeta&&pfMeta.op)delete deferredMetadataOps[pfMeta.op];
+      if(lOff===0||!cachedPlaylistPages[LIKED_ID]){
+        cachedPlaylistPages[LIKED_ID]={
+          items:ltBox.items,totalCount:lTot,offset:lOff,limit:lLim,
+          op:pfMeta&&pfMeta.op?pfMeta.op:null,capturedAt:Date.now()
+        };
+      }
+      if(pfMeta&&pfMeta.op){
+        var lHash=pfMeta.hash||capturedHashes[pfMeta.op];
+        if(lHash){
+          capturedHashes[pfMeta.op]=lHash;
+          capturedLikedOp={op:pfMeta.op,hash:lHash,vars:pfMeta.vars&&typeof pfMeta.vars==='object'?pfMeta.vars:null};
+        }
+      }
+      wakeSpaNav(LIKED_ID);
+    }else if(pfMeta&&pfMeta.op){
+      var likedReqLim=pfMeta.vars&&typeof pfMeta.vars.limit==='number'?pfMeta.vars.limit:null;
+      if(likedReqLim!==0&&(!capturedLikedOp||capturedLikedOp.op!==pfMeta.op)){
+        delete capturedHashes[pfMeta.op];
+      }else{
+        deferredMetadataOps[pfMeta.op]=true;
       }
     }
-    wakeSpaNav(LIKED_ID);
   }
 
   // 4. Confirma sessão autenticada quando a própria SPA recebe 200 OK com dados de usuário (sem chamar /v1/me)
@@ -727,38 +765,92 @@ function normTrack(entry){
   return out;
 }
 
-function normPathfinderTrack(entry){
-  if(!entry||typeof entry!=='object')return null;
-  var wrap=entry.itemV2&&typeof entry.itemV2==='object'?entry.itemV2:
-    entry.track&&typeof entry.track==='object'?entry.track:
-    entry.item&&typeof entry.item==='object'?entry.item:entry;
-  if(!wrap||typeof wrap!=='object')return null;
-  var wType=String(wrap.__typename||'');
-  if(/Episode|NotFound|Restricted|Audiobook/i.test(wType))return null;
-  var raw=wrap.data&&typeof wrap.data==='object'?wrap.data:wrap;
-  if(!raw||typeof raw!=='object')return null;
-  var rType=String(raw.__typename||'');
-  if(/Episode|NotFound|Restricted|Audiobook/i.test(rType))return null;
-  if(typeof raw.uri==='string'&&raw.uri.indexOf('spotify:episode:')===0)return null;
-  var isLocal=Boolean(rType==='LocalTrack'||wType==='LocalTrackResponseWrapper'||raw.is_local||(typeof raw.uri==='string'&&raw.uri.indexOf('spotify:local:')===0));
+function describeItemShape(sample){
+  if(!sample||typeof sample!=='object')return 'keys=none';
+  var rawKeys=Object.keys(sample).slice(0,6);
+  var keys=[];
+  for(var i=0;i<rawKeys.length;i+=1){
+    var cleanKey=String(rawKeys[i]).replace(/[^A-Za-z0-9_$-]/g,'').slice(0,32);
+    if(cleanKey)keys.push(cleanKey);
+  }
+  var typeName=typeof sample.__typename==='string'
+    ?sample.__typename.replace(/[^A-Za-z0-9_$-]/g,'').slice(0,40)
+    :'';
+  if(!typeName){
+    for(var j=0;j<rawKeys.length;j+=1){
+      var child=sample[rawKeys[j]];
+      if(child&&typeof child==='object'&&typeof child.__typename==='string'){
+        typeName=child.__typename.replace(/[^A-Za-z0-9_$-]/g,'').slice(0,40);
+        break;
+      }
+    }
+  }
+  return 'keys='+(keys.join(',')||'none')+(typeName?' type='+typeName:'');
+}
 
-  var title=cleanText(raw.name);
-  if(!title)return null;
+function classifyPathfinderTrack(entry){
+  if(!entry||typeof entry!=='object')return {status:'skipped'};
+  var wrap=null;
+  var hasNullWrapper=false;
+  var wrapKeys=['itemV3','itemV2','trackV2','track','item'];
+  for(var w=0;w<wrapKeys.length;w+=1){
+    var k=wrapKeys[w];
+    if(Object.prototype.hasOwnProperty.call(entry,k)){
+      if(entry[k]&&typeof entry[k]==='object'){wrap=entry[k];break;}
+      if(entry[k]===null)hasNullWrapper=true;
+    }
+  }
+  if(!wrap){
+    if(hasNullWrapper)return {status:'skipped'};
+    wrap=entry;
+  }
+
+  var raw=wrap;
+  var isLocal=Boolean(entry.is_local);
+  for(var depth=0;depth<4;depth+=1){
+    if(!raw||typeof raw!=='object')return {status:'skipped'};
+    var curType=String(raw.__typename||'');
+    if(/Episode|NotFound|Restricted|Audiobook/i.test(curType))return {status:'skipped'};
+    if(curType==='LocalTrack'||curType==='LocalTrackResponseWrapper'||raw.is_local)isLocal=true;
+    if(raw.data&&typeof raw.data==='object'){raw=raw.data;continue;}
+    if(raw.trackV2&&typeof raw.trackV2==='object'){raw=raw.trackV2;continue;}
+    if(raw.track&&typeof raw.track==='object'){raw=raw.track;continue;}
+    if(raw.itemV3&&typeof raw.itemV3==='object'){raw=raw.itemV3;continue;}
+    if(raw.itemV2&&typeof raw.itemV2==='object'){raw=raw.itemV2;continue;}
+    if(raw.item&&typeof raw.item==='object'){raw=raw.item;continue;}
+    break;
+  }
+  if(!raw||typeof raw!=='object')return {status:'skipped'};
+  var rType=String(raw.__typename||'');
+  if(/Episode|NotFound|Restricted|Audiobook/i.test(rType))return {status:'skipped'};
+  if(typeof raw.uri==='string'&&raw.uri.indexOf('spotify:episode:')===0)return {status:'skipped'};
+  if(typeof raw.uri==='string'&&raw.uri.indexOf('spotify:local:')===0)isLocal=true;
+
+  var rawTitle=typeof raw.name==='string'?raw.name:(typeof raw.title==='string'?raw.title:'');
+  var title=cleanText(rawTitle);
+  if(!title){
+    return isLocal?{status:'skipped'}:{status:'unknown'};
+  }
+
   var artistSrc=Array.isArray(raw.artists&&raw.artists.items)?raw.artists.items:Array.isArray(raw.artists)?raw.artists:[];
   var artists=[],seen=Object.create(null);
   for(var i=0;i<artistSrc.length;i+=1){
     var a=artistSrc[i];
-    var an=a&&a.profile&&typeof a.profile.name==='string'?cleanText(a.profile.name):(a&&typeof a.name==='string'?cleanText(a.name):'');
+    var aObj=a&&a.data&&typeof a.data==='object'?a.data:a;
+    var an=aObj&&aObj.profile&&typeof aObj.profile.name==='string'?cleanText(aObj.profile.name):
+      (aObj&&typeof aObj.name==='string'?cleanText(aObj.name):'');
     if(!an)continue;
-    var k=an.toLowerCase();
-    if(!seen[k]){seen[k]=true;artists.push(an);}
+    var ak=an.toLowerCase();
+    if(!seen[ak]){seen[ak]=true;artists.push(an);}
   }
-  if(isLocal&&artists.length===0)return null;
+  if(isLocal&&artists.length===0)return {status:'skipped'};
 
   var out={title:title,artist:artists.length>0?artists[0]:''};
   if(artists.length>0)out.artists=artists;
-  var album=raw.albumOfTrack&&typeof raw.albumOfTrack.name==='string'?cleanText(raw.albumOfTrack.name):
-    (raw.album&&typeof raw.album.name==='string'?cleanText(raw.album.name):'');
+  var albNode=raw.albumOfTrack&&typeof raw.albumOfTrack==='object'
+    ?(raw.albumOfTrack.data&&typeof raw.albumOfTrack.data==='object'?raw.albumOfTrack.data:raw.albumOfTrack)
+    :(raw.album&&typeof raw.album==='object'?raw.album:null);
+  var album=albNode&&typeof albNode.name==='string'?cleanText(albNode.name):'';
   if(album)out.album=album;
   var dMs=Number(
     raw.trackDuration&&raw.trackDuration.totalMilliseconds!==undefined?raw.trackDuration.totalMilliseconds:
@@ -768,7 +860,7 @@ function normPathfinderTrack(entry){
   if(isFinite(dMs)&&dMs>0){var dSec=Math.round(dMs/1000);if(dSec>0)out.durationSec=dSec;}
   var isrc=raw.external_ids&&typeof raw.external_ids.isrc==='string'?raw.external_ids.isrc.trim():'';
   if(isrc&&/^[A-Za-z0-9-]{8,20}$/.test(isrc))out.isrc=isrc;
-  return out;
+  return {status:'track',track:out};
 }
 
 function buildLibraryV3Vars(offset){
@@ -1032,7 +1124,12 @@ function waitForSpaPathfinder(cacheKey,plId,isLiked,reqId){
     var checkReady=function(){
       if(isCancelled(reqId)){onCancel();return true;}
       if(getFreshCachedPlaylistPage(cacheKey)){finish(true);return true;}
-      if(inFlightSpaPf===0&&hasPathfinderTracksCapability(isLiked,cacheKey)){finish(true);return true;}
+      if(inFlightSpaPf===0&&hasPathfinderTracksCapability(isLiked,cacheKey)){
+        var opCandidate=resolvePathfinderTrackOp(isLiked);
+        if(!opCandidate||!deferredMetadataOps[opCandidate.op]){
+          finish(true);return true;
+        }
+      }
       return false;
     };
     var onWake=function(wokenKey){
@@ -1081,10 +1178,12 @@ function buildPathfinderTrackVars(opName,templateVars,plId,isLiked,offset,limit)
 async function fetchTracksViaPathfinder(reqId,plId,isLiked){
   var cacheKey=isLiked?LIKED_ID:plId;
   var tracks=[],total=undefined,offset=0,pages=0;
+  var rawItemsSeen=0,skippedNonTrack=0,firstUnparsedSample=null;
   var limit=isLiked?LIKED_LIMIT:TR_LIMIT;
   var opInfo=resolvePathfinderTrackOp(isLiked);
   var activeOp=opInfo?opInfo.op:null;
   var templateVars=opInfo?opInfo.templateVars:null;
+  var usedOp=activeOp||'spa';
 
   function emitProg(){
     if(isCancelled(reqId))return;
@@ -1093,36 +1192,72 @@ async function fetchTracksViaPathfinder(reqId,plId,isLiked){
     post(p);
   }
 
+  function ingestPfItems(items){
+    for(var i=0;i<items.length&&tracks.length<MAX_TRACKS;i+=1){
+      rawItemsSeen+=1;
+      var parsed=classifyPathfinderTrack(items[i]);
+      if(parsed.status==='track'){
+        tracks.push(parsed.track);
+      }else if(parsed.status==='skipped'){
+        skippedNonTrack+=1;
+      }else if(firstUnparsedSample===null){
+        firstUnparsedSample=items[i];
+      }
+    }
+  }
+
+  function validateExtractedTracks(){
+    if(rawItemsSeen>0&&tracks.length===0&&skippedNonTrack<rawItemsSeen){
+      throw makeErr(
+        'EXTRACTION_FAILED',
+        'Não foi possível interpretar as faixas retornadas pelo Spotify.',
+        'pf-parse-empty op='+usedOp+' raw='+rawItemsSeen+' '+describeItemShape(firstUnparsedSample)
+      );
+    }
+    if(tracks.length===0&&total!==undefined&&total>0&&skippedNonTrack<total){
+      throw makeErr(
+        'EXTRACTION_FAILED',
+        'Nenhuma faixa pôde ser extraída da playlist no Spotify.',
+        'pf-zero-tracks op='+usedOp+' total='+total+' raw='+rawItemsSeen
+      );
+    }
+  }
+
   var cached=getFreshCachedPlaylistPage(cacheKey);
   if(cached){
     delete cachedPlaylistPages[cacheKey];
-    pages+=1;
+    if(cached.op)usedOp=cached.op;
     total=cached.totalCount;
-    for(var j=0;j<cached.items.length&&tracks.length<MAX_TRACKS;j+=1){
-      var c0=normPathfinderTrack(cached.items[j]);
-      if(c0)tracks.push(c0);
-    }
-    emitProg();
-    offset=cached.items.length;
-    if(cached.items.length===0||(total!==undefined&&offset>=total)){
-      return tracks;
+    if(cached.items.length>0||total===0){
+      pages+=1;
+      ingestPfItems(cached.items);
+      emitProg();
+      offset=cached.items.length;
+      if((cached.items.length===0&&total===0)||(cached.items.length>0&&total!==undefined&&offset>=total)){
+        validateExtractedTracks();
+        return tracks;
+      }
     }
   }
 
   if(!activeOp){
-    if(pages>0)return tracks;
+    if(pages>0){
+      validateExtractedTracks();
+      return tracks;
+    }
     throw makeErr('EXTRACTION_FAILED','Hash Pathfinder indisponível.','pathfinder missing-hash');
   }
 
   while(tracks.length<MAX_TRACKS&&pages<120){
     checkCancel(reqId);
-    if(total!==undefined&&offset>=total)break;
+    if(total!==undefined&&offset>=total&&(pages>0||total===0))break;
     if(!activeOp||!getOpHash(activeOp)){
       if(pages>0)break;
       throw makeErr('EXTRACTION_FAILED','Hash Pathfinder indisponível.','pathfinder missing-hash');
     }
     if(pages>0)await sleepCancel(PAGE_DELAY_MS,reqId);
     pages+=1;
+    usedOp=activeOp;
     var vars=buildPathfinderTrackVars(activeOp,templateVars,plId,isLiked,offset,limit);
     var data;
     try{
@@ -1146,16 +1281,29 @@ async function fetchTracksViaPathfinder(reqId,plId,isLiked){
     if(typeof box.totalCount==='number'&&isFinite(box.totalCount)&&box.totalCount>=0){
       total=Math.floor(box.totalCount);
     }
-    for(var i=0;i<box.items.length&&tracks.length<MAX_TRACKS;i+=1){
-      var cand=normPathfinderTrack(box.items[i]);
-      if(cand)tracks.push(cand);
+    if(pages===1&&box.items.length===0&&total!==undefined&&total>0){
+      // Operação retornou página 1 vazia apesar de totalCount > 0 (ex.: query de metadados): tenta outra operação candidata
+      delete capturedHashes[activeOp];
+      if(!isLiked&&capturedPlaylistOp&&capturedPlaylistOp.op===activeOp)capturedPlaylistOp=null;
+      if(isLiked&&capturedLikedOp&&capturedLikedOp.op===activeOp)capturedLikedOp=null;
+      var nextAlt=resolvePathfinderTrackOp(isLiked);
+      if(nextAlt&&nextAlt.op!==activeOp){
+        activeOp=nextAlt.op;templateVars=nextAlt.templateVars;pages=0;continue;
+      }
+      throw makeErr(
+        'EXTRACTION_FAILED',
+        'Nenhuma faixa pôde ser extraída da playlist no Spotify.',
+        'pf-zero-tracks op='+activeOp+' total='+total+' raw=0'
+      );
     }
+    ingestPfItems(box.items);
     emitProg();
     if(box.items.length===0)break;
     offset+=box.items.length;
     if(total!==undefined&&offset>=total)break;
     if(box.items.length<limit&&total===undefined)break;
   }
+  validateExtractedTracks();
   return tracks;
 }
 
