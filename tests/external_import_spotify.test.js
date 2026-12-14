@@ -1376,20 +1376,22 @@ test('HTTP 429 Retry-After: gives up after 2 retries and emits RATE_LIMITED with
   const secretTok = 'SECRET_SHOULD_NOT_APPEAR_IN_DIAG';
   const page = createSpotifyPage({
     session: { accessToken: secretTok, accessTokenExpirationTimestampMs: 0, isAnonymous: false },
-    respond: () => response(429, {}, { 'Retry-After': '15' }),
+    // Só a listagem ainda repete um 429 do /v1; a leitura de faixas faz uma única chamada
+    respond: (call) => call.url.includes('/v1/me/tracks') ? response(403) : response(429, {}, { 'Retry-After': '15' }),
   });
   // Sem navegação possível na página: isola o comportamento do REST
   delete page.window.history;
   delete page.window.document.querySelector;
   page.inject();
   await page.advance(0);
-  page.tracks('req_429_fail', SPOTIFY_LIKED_SONGS_ID);
+  page.list('req_429_fail');
   await page.advance(60_000);
 
-  assert.strictEqual(page.calls.length, 3, 'Should attempt initial call + 2 retries');
+  const listCalls = page.calls.filter((c) => c.url.includes('/v1/me/playlists'));
+  assert.strictEqual(listCalls.length, 3, 'Should attempt initial call + 2 retries');
   const errMsg = page.find('import_error', 'req_429_fail');
   assert.strictEqual(errMsg.code, 'RATE_LIMITED');
-  assert.match(errMsg.message, /\[pf=no-client-token; 429 \/v1\/me\/tracks retry-after=15s; ct=0 hash=0 /);
+  assert.match(errMsg.message, /\[pf=lib-timeout; 429 \/v1\/me\/playlists retry-after=15s; ct=0 hash=0 /);
   assert.strictEqual(errMsg.message.split('[').length, 2, 'Single diagnostic block');
   assert.strictEqual(errMsg.message.includes(secretTok), false);
 });
@@ -1552,7 +1554,12 @@ test('cancel_request during HTTP 429 Retry-After sleep aborts immediately withou
       accessTokenExpirationTimestampMs: Date.now() + 3600_000,
       isAnonymous: false,
     },
-    fetchImpl: async () => {
+    // O /v1 não repete mais 429 na leitura de faixas: a espera cancelável é a do Pathfinder
+    webpackChunks: [[[1], { 1: new Function(`return ["fetchLibraryTracks","query","${SAMPLE_HASH_LIKED}"]`) }]],
+    fetchImpl: async (url) => {
+      if (String(url).startsWith('https://clienttoken.spotify.com/')) {
+        return makeMockResponse({ status: 200, json: { granted_token: { token: 'ct_cancel_sleep' } } });
+      }
       fetchedCount += 1;
       return makeMockResponse({ status: 429, headers: { 'Retry-After': '10' }, json: {} });
     },
@@ -1560,6 +1567,9 @@ test('cancel_request during HTTP 429 Retry-After sleep aborts immediately withou
 
   try {
     env.inject();
+    await flushMicrotasks();
+
+    await env.window.fetch('https://clienttoken.spotify.com/v1/clienttoken', { method: 'POST', body: '{}' });
     await flushMicrotasks();
 
     const startedAt = Date.now();
@@ -2816,7 +2826,8 @@ test('v1.0.32 spa-timeout telemetry includes safe path, recent ops and DOM row c
         // Simulate SPA only firing fetchPlaylistMetadata during the navigation window
         void env.window.fetch('https://api-partner.spotify.com/pathfinder/v2/query', {
           method: 'POST',
-          headers: { Authorization: `Bearer ${secretToken}`, 'client-token': 'ct_tel' },
+          // Sem client-token: com ele, as faixas seriam lidas direto do Pathfinder
+          headers: { Authorization: `Bearer ${secretToken}` },
           body: JSON.stringify({
             operationName: 'fetchPlaylistMetadata',
             variables: { uri: `spotify:playlist:${secretPlaylistId}`, offset: 0, limit: 30 },
@@ -2864,7 +2875,7 @@ test('v1.0.32 spa-timeout telemetry includes safe path, recent ops and DOM row c
     assert.strictEqual(errMsg.code, 'RATE_LIMITED');
     assert.match(
       errMsg.message,
-      /\[pf=spa-timeout path=\/playlist\/:id ops=fetchPlaylistMetadata rows=0; 429 \/v1\/playlists\/tracks retry-after=35s; ct=1 hash=0 hooks=late nav=push moved=query /
+      /\[pf=spa-timeout path=\/playlist\/:id ops=fetchPlaylistMetadata rows=0; 429 \/v1\/playlists\/tracks retry-after=35s; ct=0 hash=0 hooks=late nav=push moved=query /
     );
     assert.strictEqual(errMsg.message.includes(secretPlaylistId), false, 'Diagnostic must mask playlist ID');
     assert.strictEqual(errMsg.message.includes(secretToken), false, 'Diagnostic must never leak token');

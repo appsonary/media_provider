@@ -60,14 +60,22 @@ var PAGE_DELAY_MS=180,MAX_POLLS=12,MAX_UNVERIFIED_POLLS=240,VERIFY_BACKOFF_MS=50
 var SPA_NAV_TIMEOUT_MS=9000,SPA_NAV_POLL_MS=250,SPA_NAV_NUDGE_MS=1500,CACHE_TTL_MS=60000;
 var FAIL_FAST_RETRY_SEC=15,DOM_SCROLL_STEPS=500,DOM_SCROLL_DELAY_MS=280;
 var LIBRARY_WAIT_MS=12000,LIBRARY_PROVOKE_MS=4000,DOM_ROWS_WAIT_MS=12000;
+var RUNTIME_WAIT_MS=2000,BUNDLE_WAIT_MS=8000;
 var REQ_BUDGET_MS=55000,REQ_RESERVE_MS=5000,MAX_ERR_LEN=300;
 var PLAYLIST_OPS=['fetchPlaylistContents','fetchPlaylist','fetchPlaylistWithGatedEntityRelations'];
+var HASH_SOURCES=['spa','runtime','bundle','fixed'];
+// Observados no web player em dez/2026. Último recurso: ficam obsoletos quando o Spotify muda a consulta.
+var FIXED_PLAYLIST_HASH='9d10e82a075b6d371a5a8161fc8b1b802ca55971d52bb79d127a0251a432c57e';
+var FIXED_LIKED_HASH='087278b20b743578a6262c2b0b4bcd20d879c503cc359a2285baf083ef944240';
 
 var nativeFetch=typeof window.fetch==='function'?window.fetch.bind(window):null;
 var accessToken=null,accessTokenExp=0,capturedBearer=null,lastRejectedBearer=null;
 var capturedClient=null,capturedPlatform='WebPlayer',capturedVersion=null;
 var pathfinderUrl=DEFAULT_PF_URL;
 var capturedHashes=Object.create(null);
+// Um mapa operação->hash por fonte; a ordem de preferência é HASH_SOURCES
+var hashesBy={spa:capturedHashes,runtime:Object.create(null),bundle:Object.create(null),fixed:Object.create(null)};
+var rejectedHashes=Object.create(null),armedRuntimes=Object.create(null),runtimeRead=false,bundleState='';
 var capturedLibraryVars=null;
 var cachedLibraryV3=null;
 var cachedPlaylistPages=Object.create(null);
@@ -83,7 +91,7 @@ var inFlightSpaPf=0;
 var spaNavWakeups=Object.create(null);
 var cancelledIds=new Set(),cancelWakeups=Object.create(null);
 var waiters=Object.create(null),reqDeadlines=Object.create(null);
-var restBlockedUntil=0,nextVerifyAt=0;
+var restBlockedUntil=0,pfBlockedUntil=0,nextVerifyAt=0;
 var inFlightLibrary=0,libraryProvoked=false;
 var knownPlaylistNames=Object.create(null);
 var spaNav=null;
@@ -493,7 +501,7 @@ function countSpaPfRequests(){
 function detectHooksTiming(){
   var early=typeof document!=='undefined'&&document.readyState==='loading'&&!countSpaPfRequests();
   var ks=Object.keys(window);
-  for(var i=0;early&&i<ks.length;i+=1){if(ks[i].indexOf('webpackChunk')===0)early=false;}
+  for(var i=0;early&&i<ks.length;i+=1){if(isChunkGlobal(ks[i]))early=false;}
   return early?'early':'late';
 }
 
@@ -544,6 +552,7 @@ function installInterceptors(){
         var failPf=function(){decPf();wakeWaiters();};
         p.then(function(res){
           if(trackPf)lastPfHttp='spa:'+(res?Number(res.status||0):0);
+          if(trackPf&&res&&res.status===429)notePfBlock(parseRetryAfter(res.headers).ms);
           if(!res||!res.ok||typeof res.clone!=='function'){failPf();return;}
           var readyMeta=reqMetaPromise||Promise.resolve();
           return readyMeta.then(function(){
@@ -593,7 +602,10 @@ function installInterceptors(){
                 var xhr=this;
                 this.addEventListener('load',function(){
                   try{
-                    if(isPathfinderUrl(u))lastPfHttp='spa:'+Number(xhr.status||0);
+                    if(isPathfinderUrl(u)){
+                      lastPfHttp='spa:'+Number(xhr.status||0);
+                      if(xhr.status===429)notePfBlock(parseRetryAfter({get:function(n){return xhr.getResponseHeader(n);}}).ms);
+                    }
                     if(xhr.status>=200&&xhr.status<300&&typeof xhr.responseText==='string'&&xhr.responseText){
                       handleObservedSpaResponse(u,xhr.__sonaryPf,xhr.__sonaryBearer,JSON.parse(xhr.responseText));
                     }
@@ -615,7 +627,7 @@ function extractProximityWebpackHashes(src){
   var m;
   while((m=opRegex.exec(src))!==null){
     var op=m[1];
-    if(isMetadataOnlyOpName(op)||capturedHashes[op])continue;
+    if(isMetadataOnlyOpName(op)||hashesBy.runtime[op])continue;
     var start=Math.max(0,m.index-300);
     var end=Math.min(src.length,m.index+m[0].length+300);
     var slice=src.slice(start,end);
@@ -626,10 +638,11 @@ function extractProximityWebpackHashes(src){
       var dist=Math.abs(hm.index-opRel);
       if(dist<bestDist){bestDist=dist;bestHash=hm[1];}
     }
-    if(bestHash)capturedHashes[op]=bestHash;
+    if(bestHash)hashesBy.runtime[op]=bestHash;
   }
 }
 
+// Módulos de chunks ainda no array global. Os do bundle de entrada nunca passam por ele: ver armRuntimes().
 function discoverWebpackHashes(){
   try{
     var chunkKeys=[];
@@ -667,12 +680,12 @@ function discoverWebpackHashes(){
           for(var p=0;p<forwardPatterns.length;p+=1){
             forwardPatterns[p].lastIndex=0;
             while((m=forwardPatterns[p].exec(src))!==null){
-              if(!isMetadataOnlyOpName(m[1])&&!capturedHashes[m[1]])capturedHashes[m[1]]=m[2];
+              if(!isMetadataOnlyOpName(m[1])&&!hashesBy.runtime[m[1]])hashesBy.runtime[m[1]]=m[2];
             }
           }
           reversePattern.lastIndex=0;
           while((m=reversePattern.exec(src))!==null){
-            if(!isMetadataOnlyOpName(m[2])&&!capturedHashes[m[2]])capturedHashes[m[2]]=m[1];
+            if(!isMetadataOnlyOpName(m[2])&&!hashesBy.runtime[m[2]])hashesBy.runtime[m[2]]=m[1];
           }
           extractProximityWebpackHashes(src);
         }
@@ -681,10 +694,82 @@ function discoverWebpackHashes(){
   }catch(_){}
 }
 
+function isChunkGlobal(name){return name.indexOf('webpackChunk')===0||name.indexOf('rspackChunk')===0;}
+
+// Só os hashes das consultas de faixas: a listagem continua esperando o libraryV3 da própria SPA
+function scanTrackHashes(src,target){
+  if(typeof src!=='string'||(src.indexOf('fetchPlaylist')===-1&&src.indexOf('fetchLibraryTracks')===-1))return;
+  var re=/"(fetchPlaylistContents|fetchPlaylist|fetchPlaylistWithGatedEntityRelations|fetchLibraryTracks)","query","([a-f0-9]{64})"/g,m;
+  while((m=re.exec(src))!==null){if(!target[m[1]])target[m[1]]=m[2];}
+}
+
+// Recebe o require do bundler e lê o texto dos módulos, sem executar nenhum
+function readRuntimeModules(req){
+  try{
+    var mods=req&&req.m;
+    if(!mods)return;
+    var keys=Object.keys(mods);
+    for(var i=0;i<keys.length;i+=1){
+      if(typeof mods[keys[i]]==='function')scanTrackHashes(Function.prototype.toString.call(mods[keys[i]]),hashesBy.runtime);
+    }
+  }catch(_){}
+  // Outro runtime da página, sem essas consultas, não encerra a espera pelo do web player
+  if(hashesBy.runtime.fetchPlaylist||hashesBy.runtime.fetchPlaylistContents||hashesBy.runtime.fetchLibraryTracks)runtimeRead=true;
+  wakeWaiters();
+}
+
+// Um chunk vazio cujo 3º item o runtime chama com o require: na hora, se já carregou, ou quando carregar
+function armRuntimes(){
+  try{
+    var names=Object.keys(window).filter(isChunkGlobal);
+    if(names.length===0){window.rspackChunk=[];names.push('rspackChunk');}
+    for(var i=0;i<names.length;i+=1){
+      var chunks=window[names[i]];
+      if(armedRuntimes[names[i]]||!chunks||typeof chunks.push!=='function')continue;
+      armedRuntimes[names[i]]=true;
+      chunks.push([['sonary-import-'+Date.now()+'-'+i],{},readRuntimeModules]);
+    }
+  }catch(_){}
+}
+
+function findBundleUrl(){
+  try{
+    var list=document.scripts||[];
+    for(var i=0;i<list.length;i+=1){
+      var u=String(list[i].src||'');
+      if(/^https:\\/\\/open\\.spotifycdn\\.com\\/cdn\\/build\\/web-player\\/web-player\\.[A-Za-z0-9_.-]+\\.js$/.test(u))return u;
+    }
+  }catch(_){}
+  return '';
+}
+
+// Uma única leitura por página, sem token nem cookies. Qualquer falha só passa a vez à próxima fonte.
+function loadBundleHashes(reqId){
+  if(!bundleState){
+    var url=nativeFetch?findBundleUrl():'';
+    bundleState=url?'loading':'done';
+    if(url){
+      var finish=function(){bundleState='done';wakeWaiters();};
+      nativeFetch(url,{method:'GET',credentials:'omit'}).then(function(res){
+        return res&&res.ok?res.text():'';
+      }).then(function(src){scanTrackHashes(src,hashesBy.bundle);}).then(finish,finish);
+    }
+  }
+  return waitUntil(reqId,Math.min(BUNDLE_WAIT_MS,timeLeft(reqId)-REQ_RESERVE_MS),POLL_MS,function(){return bundleState==='done';});
+}
+
+// Primeira fonte com um hash ainda não rejeitado: {hash,src} ou null
+function findOpHash(op,skipSrc){
+  for(var i=0;i<HASH_SOURCES.length;i+=1){
+    var src=HASH_SOURCES[i],hash=hashesBy[src][op];
+    if(hash&&!rejectedHashes[hash]&&!(skipSrc&&skipSrc[src]))return {hash:hash,src:src};
+  }
+  return null;
+}
 function getOpHash(op){
-  if(capturedHashes[op])return capturedHashes[op];
-  discoverWebpackHashes();
-  return capturedHashes[op]||null;
+  var found=findOpHash(op);
+  if(!found){discoverWebpackHashes();found=findOpHash(op);}
+  return found?found.hash:null;
 }
 
 function readDomSession(){
@@ -728,6 +813,7 @@ function buildAuthHeaders(tok,isJsonPost){
 
 function restBlockLeftMs(){return Math.max(0,restBlockedUntil-Date.now());}
 function noteRestBlock(ms){restBlockedUntil=Math.max(restBlockedUntil,Date.now()+ms);}
+function notePfBlock(ms){pfBlockedUntil=Math.max(pfBlockedUntil,Date.now()+ms);}
 
 // 'valid' | 'invalid' (somente 401) | 'unknown' (429, falha de rede ou resposta inconclusiva)
 async function verifyBearer(tok){
@@ -797,11 +883,22 @@ function checkRestBlock(isRest,label){
   if(left>0)throw makeRateLimitErr('cooldown '+label+' retry-after='+Math.ceil(left/1000)+'s',left);
 }
 
+// Espera um bloqueio curto do Pathfinder; se for longo ou não couber no prazo do pedido, falha sem consultar
+async function respectPfBlock(label,reqId){
+  var left=pfBlockedUntil-Date.now();
+  if(left<=0)return;
+  if(left>FAIL_FAST_RETRY_SEC*1000||left+REQ_RESERVE_MS>timeLeft(reqId)){
+    throw makeRateLimitErr('cooldown '+label+' retry-after='+Math.ceil(left/1000)+'s',left);
+  }
+  await sleepCancel(left+RETRY_PAD_MS,reqId);
+}
+
 async function fetchWithAuthAndRetry(url,method,body,reqId,label,max429){
   checkCancel(reqId);
   if(!nativeFetch)throw makeErr('EXTRACTION_FAILED','Ambiente WebView sem suporte a fetch.');
   var isRest=isSafeApiUrl(url);
   checkRestBlock(isRest,label);
+  if(!isRest)await respectPfBlock(label,reqId);
   var tok=await ensureToken(false);
   checkCancel(reqId);
   if(!tok)throw makeErr('AUTH_EXPIRED','Sua sessão do Spotify expirou. Faça login novamente.');
@@ -825,7 +922,7 @@ async function fetchWithAuthAndRetry(url,method,body,reqId,label,max429){
     }
     if(!isRest)lastPfHttp='own:'+Number(res.status||0);
     var ra=res.status===429?parseRetryAfter(res.headers):null;
-    if(ra&&isRest)noteRestBlock(ra.ms);
+    if(ra)(isRest?noteRestBlock:notePfBlock)(ra.ms);
     checkCancel(reqId);
 
     if(res.status===401){
@@ -858,9 +955,9 @@ async function apiGet(url,reqId,pathLabel,max429){
   return fetchWithAuthAndRetry(url,'GET',undefined,reqId,pathLabel||'/v1',max429);
 }
 
-async function pathfinderQuery(opName,variables,reqId){
+async function pathfinderQuery(opName,variables,reqId,knownHash){
   checkCancel(reqId);
-  var hash=getOpHash(opName);
+  var hash=knownHash||getOpHash(opName);
   if(!hash)throw makeErr('EXTRACTION_FAILED','Operação Pathfinder indisponível.','pathfinder '+opName+' missing-hash');
   var targetUrl=isPathfinderUrl(pathfinderUrl)?pathfinderUrl:DEFAULT_PF_URL;
   var payload=JSON.stringify({
@@ -870,21 +967,19 @@ async function pathfinderQuery(opName,variables,reqId){
   });
   var res=await fetchWithAuthAndRetry(targetUrl,'POST',payload,reqId,'pathfinder/'+opName,MAX_429_RETRIES);
   var json=res.data;
-  if(!res.ok||!json||typeof json!=='object'){
-    throw makeErr('EXTRACTION_FAILED','Falha ao consultar biblioteca no Spotify.','HTTP '+res.status+' pathfinder/'+opName);
-  }
-  if(Array.isArray(json.errors)&&json.errors.length>0&&!json.data){
+  if(json&&Array.isArray(json.errors)&&json.errors.length>0&&!json.data){
     var msg0=String((json.errors[0]&&json.errors[0].message)||'');
     var code0=String((json.errors[0]&&json.errors[0].extensions&&json.errors[0].extensions.code)||'');
     if(/PersistedQueryNotFound/i.test(msg0)||/PERSISTED_QUERY_NOT_FOUND/i.test(code0)){
-      delete capturedHashes[opName];
-      if(capturedPlaylistOp&&capturedPlaylistOp.op===opName)capturedPlaylistOp=null;
-      if(capturedLikedOp&&capturedLikedOp.op===opName)capturedLikedOp=null;
+      rejectedHashes[hash]=true;
       var pqErr=makeErr('EXTRACTION_FAILED','Consulta Pathfinder desatualizada.','pathfinder '+opName+' PersistedQueryNotFound');
       pqErr.persistedNotFound=true;
       throw pqErr;
     }
-    throw makeErr('EXTRACTION_FAILED','Erro na consulta Pathfinder do Spotify.','pathfinder '+opName+' gql-error');
+    if(res.ok)throw makeErr('EXTRACTION_FAILED','Erro na consulta Pathfinder do Spotify.','pathfinder '+opName+' gql-error');
+  }
+  if(!res.ok||!json||typeof json!=='object'){
+    throw makeErr('EXTRACTION_FAILED','Falha ao consultar biblioteca no Spotify.','HTTP '+res.status+' pathfinder/'+opName);
   }
   return json.data;
 }
@@ -1236,7 +1331,8 @@ async function listPlaylists(reqId){
         pfReason=(lateErr&&lateErr.diag)||'pf-failed';
       }
     }
-    throw attachPfDiag(restErr,pfReason,Boolean(getOpHash('libraryV3')));
+    var libHash=getOpHash('libraryV3')?findOpHash('libraryV3'):null;
+    throw attachPfDiag(restErr,pfReason,Boolean(libHash),libHash&&libHash.src);
   }
 }
 
@@ -1250,23 +1346,45 @@ function getFreshCachedPlaylistPage(cacheKey){
   return entry;
 }
 
-function resolvePathfinderTrackOp(isLiked){
-  if(isLiked){
-    if(capturedLikedOp&&!isMetadataOnlyOpName(capturedLikedOp.op)&&getOpHash(capturedLikedOp.op)){
-      return {op:capturedLikedOp.op,templateVars:capturedLikedOp.vars};
+// Operação de faixas utilizável agora, sem esperar: {op,hash,src,templateVars} ou null.
+// A fonte manda mais que a operação; as variáveis capturadas da SPA valem com o hash de qualquer fonte.
+function resolvePathfinderTrackOp(isLiked,skipSrc,skipOps){
+  var captured=isLiked?capturedLikedOp:capturedPlaylistOp;
+  var ops=isLiked?['fetchLibraryTracks']:PLAYLIST_OPS;
+  if(captured&&!isMetadataOnlyOpName(captured.op))ops=[captured.op].concat(ops);
+  for(var round=0;round<2;round+=1){
+    for(var s=0;s<HASH_SOURCES.length;s+=1){
+      var src=HASH_SOURCES[s];
+      if(skipSrc&&skipSrc[src])continue;
+      for(var i=0;i<ops.length;i+=1){
+        var hash=hashesBy[src][ops[i]];
+        if(!hash||rejectedHashes[hash]||(skipOps&&skipOps[ops[i]]))continue;
+        return {op:ops[i],hash:hash,src:src,templateVars:captured&&captured.op===ops[i]?captured.vars:null};
+      }
     }
-    if(getOpHash('fetchLibraryTracks')){
-      return {op:'fetchLibraryTracks',templateVars:null};
-    }
-    return null;
-  }
-  if(capturedPlaylistOp&&!isMetadataOnlyOpName(capturedPlaylistOp.op)&&getOpHash(capturedPlaylistOp.op)){
-    return {op:capturedPlaylistOp.op,templateVars:capturedPlaylistOp.vars};
-  }
-  for(var i=0;i<PLAYLIST_OPS.length;i+=1){
-    if(getOpHash(PLAYLIST_OPS[i]))return {op:PLAYLIST_OPS[i],templateVars:null};
+    if(round===0){armRuntimes();discoverWebpackHashes();}
   }
   return null;
+}
+
+// Percorre as fontes em ordem, esperando o runtime e o bundle por prazo curto
+async function prepareTrackOp(reqId,isLiked,skipSrc,skipOps){
+  var find=function(){return resolvePathfinderTrackOp(isLiked,skipSrc,skipOps);};
+  var found=find();
+  if(!found&&!skipSrc.runtime&&!skipSrc.bundle&&!skipSrc.fixed){
+    await waitUntil(reqId,RUNTIME_WAIT_MS,POLL_MS,function(){return runtimeRead||Boolean(find());});
+    found=find();
+  }
+  if(!found&&!skipSrc.bundle&&!skipSrc.fixed){
+    await loadBundleHashes(reqId);
+    found=find();
+  }
+  if(!found&&!skipSrc.fixed){
+    hashesBy.fixed.fetchPlaylistContents=hashesBy.fixed.fetchPlaylist=FIXED_PLAYLIST_HASH;
+    hashesBy.fixed.fetchLibraryTracks=FIXED_LIKED_HASH;
+    found=find();
+  }
+  return found||null;
 }
 
 function hasPathfinderTracksCapability(isLiked,cacheKey){
@@ -1274,6 +1392,8 @@ function hasPathfinderTracksCapability(isLiked,cacheKey){
   if(!capturedClient)return false;
   return Boolean(resolvePathfinderTrackOp(isLiked));
 }
+// Basta o client-token: o hash é obtido por prepareTrackOp() na hora da consulta
+function canTryPathfinder(cacheKey){return Boolean(capturedClient||getFreshCachedPlaylistPage(cacheKey));}
 
 function canAttemptSpaNavigation(){
   if(typeof document==='undefined')return false;
@@ -1471,19 +1591,33 @@ function buildPathfinderTrackVars(opName,templateVars,plId,isLiked,offset,limit)
     return copy;
   }
   if(isLiked)return {offset:offset,limit:limit};
-  if(opName==='fetchPlaylistContents')return {uri:'spotify:playlist:'+plId,offset:offset,limit:limit};
-  return {uri:'spotify:playlist:'+plId,offset:offset,limit:limit,enableWatchFeedEntrypoint:false};
+  var vars={uri:'spotify:playlist:'+plId,offset:offset,limit:limit};
+  if(opName!=='fetchPlaylistContents')vars.enableWatchFeedEntrypoint=false;
+  vars.includeEpisodeContentRatingsV2=false;
+  return vars;
 }
 
-async function fetchTracksViaPathfinder(reqId,plId,isLiked){
+async function fetchTracksViaPathfinder(reqId,plId,isLiked,trace){
   var cacheKey=isLiked?LIKED_ID:plId;
   var tracks=[],total=undefined,offset=0,pages=0;
   var rawItemsSeen=0,skippedNonTrack=0,firstUnparsedSample=null;
   var limit=isLiked?LIKED_LIMIT:TR_LIMIT;
-  var opInfo=resolvePathfinderTrackOp(isLiked);
-  var activeOp=opInfo?opInfo.op:null;
-  var templateVars=opInfo?opInfo.templateVars:null;
-  var usedOp=activeOp||'spa';
+  var opInfo=null,usedOp='spa',skipSrc=Object.create(null),skipOps=Object.create(null);
+
+  function useOp(next){
+    opInfo=next;
+    if(next){usedOp=next.op;trace.hsrc=next.src;}
+  }
+  // A operação respondeu a página 1 sem faixas legíveis: descarta o que veio da SPA e tenta outra, se houver
+  function switchOp(){
+    skipOps[opInfo.op]=true;
+    delete capturedHashes[opInfo.op];
+    if(!isLiked&&capturedPlaylistOp&&capturedPlaylistOp.op===opInfo.op)capturedPlaylistOp=null;
+    if(isLiked&&capturedLikedOp&&capturedLikedOp.op===opInfo.op)capturedLikedOp=null;
+    var alt=resolvePathfinderTrackOp(isLiked,skipSrc,skipOps);
+    if(alt)useOp(alt);
+    return Boolean(alt);
+  }
 
   function emitProg(){
     if(isCancelled(reqId))return;
@@ -1540,7 +1674,8 @@ async function fetchTracksViaPathfinder(reqId,plId,isLiked){
     }
   }
 
-  if(!activeOp){
+  if(capturedClient)useOp(await prepareTrackOp(reqId,isLiked,skipSrc,skipOps));
+  if(!opInfo){
     if(pages>0){
       validateExtractedTracks();
       return tracks;
@@ -1551,31 +1686,27 @@ async function fetchTracksViaPathfinder(reqId,plId,isLiked){
   while(tracks.length<MAX_TRACKS&&pages<120){
     checkCancel(reqId);
     if(total!==undefined&&offset>=total&&(pages>0||total===0))break;
-    if(!activeOp||!getOpHash(activeOp)){
-      if(pages>0)break;
-      throw makeErr('EXTRACTION_FAILED','Hash Pathfinder indisponível.','pathfinder missing-hash');
-    }
     if(pages>0)await sleepCancel(PAGE_DELAY_MS,reqId);
     pages+=1;
-    usedOp=activeOp;
-    var vars=buildPathfinderTrackVars(activeOp,templateVars,plId,isLiked,offset,limit);
+    var vars=buildPathfinderTrackVars(opInfo.op,opInfo.templateVars,plId,isLiked,offset,limit);
     var data;
     try{
-      data=await pathfinderQuery(activeOp,vars,reqId);
+      data=await pathfinderQuery(opInfo.op,vars,reqId,opInfo.hash);
     }catch(err){
-      if(err&&err.persistedNotFound&&pages===1&&!isLiked){
-        var alt=resolvePathfinderTrackOp(false);
-        if(alt&&alt.op!==activeOp){
-          activeOp=alt.op;templateVars=alt.templateVars;pages=0;continue;
-        }
-      }
-      throw err;
+      if(!err||!err.persistedNotFound)throw err;
+      // Hash recusado: repete a mesma página com a próxima fonte, cada uma no máximo uma vez
+      skipSrc[opInfo.src]=true;
+      var nextInfo=await prepareTrackOp(reqId,isLiked,skipSrc,skipOps);
+      if(!nextInfo)throw err;
+      useOp(nextInfo);
+      pages-=1;
+      continue;
     }
     var box=isLiked
       ?(data&&data.me&&data.me.library&&data.me.library.tracks)
       :(data&&data.playlistV2&&data.playlistV2.content);
     if(!box||!Array.isArray(box.items)){
-      if(pages===1)throw makeErr('EXTRACTION_FAILED','Resposta Pathfinder de faixas inesperada.','pathfinder '+activeOp+' invalid');
+      if(pages===1)throw makeErr('EXTRACTION_FAILED','Resposta Pathfinder de faixas inesperada.','pathfinder '+opInfo.op+' invalid');
       break;
     }
     if(typeof box.totalCount==='number'&&isFinite(box.totalCount)&&box.totalCount>=0){
@@ -1583,29 +1714,18 @@ async function fetchTracksViaPathfinder(reqId,plId,isLiked){
     }
     if(pages===1&&box.items.length===0&&total!==undefined&&total>0){
       // Operação retornou página 1 vazia apesar de totalCount > 0 (ex.: query de metadados): tenta outra operação candidata
-      delete capturedHashes[activeOp];
-      if(!isLiked&&capturedPlaylistOp&&capturedPlaylistOp.op===activeOp)capturedPlaylistOp=null;
-      if(isLiked&&capturedLikedOp&&capturedLikedOp.op===activeOp)capturedLikedOp=null;
-      var nextAlt=resolvePathfinderTrackOp(isLiked);
-      if(nextAlt&&nextAlt.op!==activeOp){
-        activeOp=nextAlt.op;templateVars=nextAlt.templateVars;pages=0;continue;
-      }
+      if(switchOp()){pages=0;continue;}
       throw makeErr(
         'EXTRACTION_FAILED',
         'Nenhuma faixa pôde ser extraída da playlist no Spotify.',
-        'pf-zero-tracks op='+activeOp+' total='+total+' raw=0'
+        'pf-zero-tracks op='+usedOp+' total='+total+' raw=0'
       );
     }
     ingestPfItems(box.items);
     if(pages===1&&rawItemsSeen>0&&tracks.length===0&&skippedNonTrack<rawItemsSeen){
       // Operação atual retornou stubs sem title (pf-parse-empty): invalida e tenta próxima operação em PLAYLIST_OPS
-      delete capturedHashes[activeOp];
-      if(!isLiked&&capturedPlaylistOp&&capturedPlaylistOp.op===activeOp)capturedPlaylistOp=null;
-      if(isLiked&&capturedLikedOp&&capturedLikedOp.op===activeOp)capturedLikedOp=null;
-      var parseAlt=resolvePathfinderTrackOp(isLiked);
-      if(parseAlt&&parseAlt.op!==activeOp){
-        rawItemsSeen=0;skippedNonTrack=0;firstUnparsedSample=null;
-        activeOp=parseAlt.op;templateVars=parseAlt.templateVars;pages=0;continue;
+      if(switchOp()){
+        rawItemsSeen=0;skippedNonTrack=0;firstUnparsedSample=null;pages=0;continue;
       }
       validateExtractedTracks();
     }
@@ -1621,13 +1741,13 @@ async function fetchTracksViaPathfinder(reqId,plId,isLiked){
 
 async function fetchFirstPlaylistPageRest(plId,reqId){
   var enc=encodeURIComponent(plId);
-  var r1=await apiGet(API+'/v1/playlists/'+enc+'/tracks?limit='+TR_LIMIT+'&offset=0&additional_types=track',reqId,'/v1/playlists/tracks');
+  var r1=await apiGet(API+'/v1/playlists/'+enc+'/tracks?limit='+TR_LIMIT+'&offset=0&additional_types=track',reqId,'/v1/playlists/tracks',0);
   if(r1.ok&&r1.data&&typeof r1.data==='object')return {page:r1.data,base:'/v1/playlists/'+enc+'/tracks',label:'/v1/playlists/tracks'};
   if(r1.status===403||r1.status===404){
-    var r2=await apiGet(API+'/v1/playlists/'+enc+'/items?limit='+TR_LIMIT+'&offset=0&additional_types=track',reqId,'/v1/playlists/items');
+    var r2=await apiGet(API+'/v1/playlists/'+enc+'/items?limit='+TR_LIMIT+'&offset=0&additional_types=track',reqId,'/v1/playlists/items',0);
     if(r2.ok&&r2.data&&typeof r2.data==='object')return {page:r2.data,base:'/v1/playlists/'+enc+'/items',label:'/v1/playlists/items'};
     if(r2.status===403||r2.status===404){
-      var r3=await apiGet(API+'/v1/playlists/'+enc+'?additional_types=track',reqId,'/v1/playlists');
+      var r3=await apiGet(API+'/v1/playlists/'+enc+'?additional_types=track',reqId,'/v1/playlists',0);
       var emb=r3.ok&&r3.data&&(r3.data.tracks||r3.data.items);
       if(emb&&typeof emb==='object'&&Array.isArray(emb.items))return {page:emb,base:'/v1/playlists/'+enc+'/tracks',label:'/v1/playlists/tracks'};
     }
@@ -1683,7 +1803,7 @@ async function fetchTracksViaRest(reqId,cid,isLiked){
     seenUrls.add(next);
     if(pages>0)await sleepCancel(PAGE_DELAY_MS,reqId);
     pages+=1;
-    var res=await apiGet(next,reqId,label);
+    var res=await apiGet(next,reqId,label,0);
     if(!res.ok||!res.data||typeof res.data!=='object'){
       if(pages===1)throw makeErr('EXTRACTION_FAILED','Não foi possível ler as faixas no Spotify.','HTTP '+res.status+' '+label);
       break;
@@ -1853,7 +1973,7 @@ function waitForTargetContent(cacheKey,isLiked,reqId,pfErr,allowPf){
       var page=getFreshCachedPlaylistPage(cacheKey);
       // Com o Pathfinder limitado (429), só serve uma página que já esteja completa
       if(page&&(!pfErr||pfErr.code!=='RATE_LIMITED'||page.items.length>=page.totalCount))return 'pf';
-      if(!pfErr&&inFlightSpaPf===0&&hasPathfinderTracksCapability(isLiked,cacheKey))return 'pf';
+      if(!pfErr&&inFlightSpaPf===0&&canTryPathfinder(cacheKey))return 'pf';
     }
     return domShowsTarget(cacheKey)&&hasReadableDomRow()?'rows':'';
   });
@@ -1972,8 +2092,8 @@ function buildSpaTimeoutDiag(){
 }
 
 // Sinais sem dados do usuário: ct/hash (0/1), momento dos hooks, navegação e sua prova, consultas em voo,
-// último HTTP do Pathfinder e consultas da SPA vistas pelos hooks / registradas pelo navegador.
-function buildSignals(hasHash){
+// último HTTP do Pathfinder e consultas da SPA vistas pelos hooks / registradas pelo navegador, fonte do último hash usado.
+function buildSignals(hasHash,hashSrc){
   var n=spaNav,net=countSpaPfRequests();
   var nav=n?[n.clicked?'click':'',n.pushed?'push':''].filter(Boolean).join('+')||'none':'none';
   var seen=spaPfSeen-(n?n.seenBefore:0);
@@ -1982,16 +2102,18 @@ function buildSignals(hasHash){
   try{main=document.querySelector('main')?1:0;}catch(_){}
   return 'ct='+(capturedClient?1:0)+' hash='+(hasHash?1:0)+' hooks='+hooksTiming+
     ' nav='+nav+' moved='+(navEvidence()||0)+' fly='+inFlightSpaPf+' pfhttp='+lastPfHttp+
-    ' spa='+seen+'/'+total+' main='+main;
+    ' spa='+seen+'/'+total+' main='+main+' hsrc='+(hashSrc||'none');
 }
 
-function attachPfDiag(restErr,pfReason,hasHash){
+function attachPfDiag(restErr,pfReason,hasHash,hashSrc,pfErr){
   if(!restErr)return restErr;
-  var baseMsg=String(restErr.message||'Falha ao ler dados do Spotify.').replace(/\\s*\\[[^\\]]*\\]$/,'');
-  var tail=(restErr.diag?'; '+restErr.diag:'')+'; '+buildSignals(hasHash);
+  // Com o Pathfinder consultado, o 429 do /v1 só entra no diagnóstico: esperar o prazo dele não resolveria nada
+  var main=pfErr&&(restErr.code==='RATE_LIMITED'||pfErr.code==='RATE_LIMITED')?pfErr:restErr;
+  var baseMsg=String(main.message||'Falha ao ler dados do Spotify.').replace(/\\s*\\[[^\\]]*\\]$/,'');
+  var tail=(restErr.diag?'; '+restErr.diag:'')+'; '+buildSignals(hasHash,hashSrc);
   // O app corta a mensagem em 300 caracteres: encurta a causa do Pathfinder, nunca os sinais
   var room=Math.max(0,MAX_ERR_LEN-baseMsg.length-tail.length-6);
-  return makeErr(restErr.code||'EXTRACTION_FAILED',baseMsg,'pf='+String(pfReason||'none').slice(0,room)+tail);
+  return makeErr(main.code||'EXTRACTION_FAILED',baseMsg,'pf='+String(pfReason||'none').slice(0,room)+tail);
 }
 
 async function fetchTracks(reqId,plId){
@@ -2000,7 +2122,7 @@ async function fetchTracks(reqId,plId){
   if(!cid)throw makeErr('EXTRACTION_FAILED','Identificador de playlist inválido.');
   var isLiked=cid===LIKED_ID||cid==='liked_songs';
   var cacheKey=isLiked?LIKED_ID:cid;
-  var pfReason='',pfErr=null,navigated=false;
+  var pfReason='',pfErr=null,navigated=false,trace={hsrc:''};
 
   function postTracks(tracks){
     checkCancel(reqId);
@@ -2008,7 +2130,7 @@ async function fetchTracks(reqId,plId){
   }
   async function tryPathfinder(){
     try{
-      postTracks(await fetchTracksViaPathfinder(reqId,cid,isLiked));
+      postTracks(await fetchTracksViaPathfinder(reqId,cid,isLiked,trace));
       return true;
     }catch(err){
       if(err&&(err.__cancelled||err.code==='AUTH_EXPIRED'))throw err;
@@ -2018,14 +2140,15 @@ async function fetchTracks(reqId,plId){
     }
   }
 
-  var canPf=hasPathfinderTracksCapability(isLiked,cacheKey);
+  // Consulta direta primeiro; a navegação só é necessária para revelar o client-token
+  var canPf=canTryPathfinder(cacheKey);
   if(!canPf&&canAttemptSpaNavigation()){
     navigated=true;
-    var navCaptured=await waitForSpaPathfinder(cacheKey,cid,isLiked,reqId);
+    await waitForSpaPathfinder(cacheKey,cid,isLiked,reqId);
     checkCancel(reqId);
-    canPf=Boolean(navCaptured||hasPathfinderTracksCapability(isLiked,cacheKey));
+    canPf=canTryPathfinder(cacheKey);
   }else if(!canPf){
-    pfReason=capturedClient?'missing-hash':'no-client-token';
+    pfReason='no-client-token';
   }
   if(canPf&&await tryPathfinder())return;
 
@@ -2053,8 +2176,9 @@ async function fetchTracks(reqId,plId){
     postTracks(await fetchTracksViaRest(reqId,cid,isLiked));
   }catch(restErr){
     if(restErr&&(restErr.__cancelled||restErr.code==='AUTH_EXPIRED'))throw restErr;
-    if(!pfErr&&hasPathfinderTracksCapability(isLiked,cacheKey)&&await tryPathfinder())return;
-    throw attachPfDiag(restErr,pfReason,Boolean(resolvePathfinderTrackOp(isLiked)));
+    if(!pfErr&&canTryPathfinder(cacheKey)&&await tryPathfinder())return;
+    var info=resolvePathfinderTrackOp(isLiked);
+    throw attachPfDiag(restErr,pfReason,Boolean(info),trace.hsrc||(info&&info.src),pfErr);
   }
 }
 

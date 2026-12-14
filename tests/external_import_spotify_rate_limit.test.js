@@ -227,14 +227,15 @@ test('cooldown: durante o bloqueio, a playlist seguinte ainda é lida pelo DOM',
   assert.strictEqual(page.v1().length, 1);
 });
 
-test('Retry-After curto: espera o tempo real (sem teto de 10s), no máximo 2 retries', async () => {
+test('listagem, Retry-After curto: espera o tempo real (sem teto de 10s), no máximo 2 retries', async () => {
   const waits = ['2', '12'];
   const page = createSpotifyPage({
     session: session(),
     respond: (call) => {
       if (!call.url.startsWith(V1)) return null;
+      if (call.url.includes('/me/tracks')) return response(403);
       if (waits.length) return limited(waits.shift());
-      return response(200, { total: 1, items: [{ track: { name: 'Ok', artists: [{ name: 'A' }] } }] });
+      return response(200, { total: 1, items: [{ id: 'p1', name: 'Ok', tracks: { total: 1 } }] });
     },
   });
   // Sem navegação possível: isola o comportamento do REST
@@ -242,12 +243,12 @@ test('Retry-After curto: espera o tempo real (sem teto de 10s), no máximo 2 ret
   delete page.window.document.querySelector;
   page.inject();
   await page.advance(0);
-  page.tracks('t1', SPOTIFY_LIKED_SONGS_ID);
-  await page.advance(20_000);
-  const [a, b, c] = page.v1().map((x) => x.t);
+  page.list('r1');
+  await page.advance(30_000);
+  const [a, b, c] = page.v1().filter((x) => x.url.includes('/me/playlists')).map((x) => x.t);
   assert.ok(b - a >= 2000 && b - a < 2300);
   assert.ok(c - b >= 12_000 && c - b < 12_300);
-  assert.deepStrictEqual(titlesOf(page.find('import_tracks_result', 't1')), ['Ok']);
+  assert.deepStrictEqual(page.find('import_playlists_result', 'r1').playlists.map((p) => p.name), ['Ok']);
 });
 
 for (const [label, reply] of [
@@ -330,7 +331,10 @@ test('diagnóstico: distingue consultas que a SPA fez fora dos hooks e o 429 rec
   page.tracks('t1', 'alvo');
   await page.advance(40_000);
   const { message } = page.find('import_error', 't1');
-  assert.match(message, /ct=1 hash=0/);
+  // O hash não depende mais da SPA; o 429 que ela recebeu vale também para a consulta direta
+  assert.match(message, /ct=1 hash=1/);
+  assert.match(message, /pf=cooldown pathfinder\/fetchPlaylistContents retry-after=\d+s/);
+  assert.strictEqual(page.calls.filter((c) => c.by === 'script' && c.url === PATHFINDER_URL).length, 0);
   assert.match(message, /moved=query/);
   assert.match(message, /pfhttp=spa:429/);
   assert.match(message, /spa=1\/2/);
