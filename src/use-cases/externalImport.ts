@@ -8,6 +8,7 @@ import {
   ExternalImportScriptPayload,
   ExternalImportSource,
 } from '../contract/mediaProvider';
+import { SPOTIFY_ICON_BASE64 } from './externalImportIcons';
 
 export const SPOTIFY_SOURCE_ID = 'spotify';
 export const SPOTIFY_LIKED_SONGS_ID = '__liked_songs__';
@@ -21,6 +22,7 @@ export const SPOTIFY_IMPORT_SOURCE: ExternalImportSource = {
   readyUrlPrefixes: ['https://open.spotify.com/'],
   userAgent:
     'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  iconBase64: SPOTIFY_ICON_BASE64,
 };
 
 /**

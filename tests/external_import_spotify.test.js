@@ -356,6 +356,26 @@ test('Contract & Manifest: importAuthHosts (with clienttoken), Desktop UA, bundl
   }
 });
 
+test('Spotify source icon: iconBase64 is a single-line 96x96 transparent PNG within app limits, and bundle stays under 2 MB', async () => {
+  const [spotify] = await createDefaultMediaProvider().getExternalImportSources();
+  const icon = spotify.iconBase64;
+
+  assert.match(icon, /^iVBORw0KGgo[A-Za-z0-9+/]*={0,2}$/, 'raw base64 PNG: no data: prefix, spaces or line breaks');
+  assert.strictEqual(icon.length % 4, 0);
+  assert.ok(icon.length < 8000, `${icon.length} chars`);
+
+  const png = Buffer.from(icon, 'base64');
+  assert.strictEqual(png.toString('base64'), icon);
+  assert.strictEqual(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+  assert.strictEqual(png.toString('latin1', 12, 16), 'IHDR');
+  assert.strictEqual(png.readUInt32BE(16), 96);
+  assert.strictEqual(png.readUInt32BE(20), 96);
+  assert.strictEqual(png[25], 6, 'RGBA color type (alpha channel)');
+
+  assert.ok(fs.statSync(BUNDLE_PATH).size < 2 * 1024 * 1024);
+  assert.ok(fs.readFileSync(BUNDLE_PATH, 'utf8').includes(icon), 'bundle must ship the icon');
+});
+
 test('Auth detection & double-injection guard: accounts.spotify.com and anonymous sessions emit import_auth_required; authenticated DOM session emits import_ready once', async () => {
   const loginEnv = createSpotifyVmEnv({ hostname: 'accounts.spotify.com' });
   try {
