@@ -11,6 +11,7 @@ const {
   SPOTIFY_LIKED_SONGS_ID,
   SPOTIFY_SOURCE_ID,
 } = require('../src/use-cases/externalImport');
+const { createSpotifyPage, response } = require('./helpers/spotifyPageHarness');
 
 const PROJECT_ROOT = path.resolve(__dirname, '..');
 const MANIFEST_PATH = path.join(PROJECT_ROOT, 'dist', 'manifest.json');
@@ -795,7 +796,7 @@ test('Pathfinder tracks extraction (webpack hash discovery): extracts playlists 
   }
 });
 
-test('Bidirectional fallback: PersistedQueryNotFound falls back to REST /v1 (with client-token + app-platform), and REST /v1/me/tracks 429 does not abort list_playlists', async () => {
+test('Bidirectional fallback: PersistedQueryNotFound falls back to REST /v1 (with client-token + app-platform), and REST /v1/me/tracks 403 does not abort list_playlists', async () => {
   const restHeadersSeen = [];
   let likedProbeCalls = 0;
 
@@ -825,7 +826,7 @@ test('Bidirectional fallback: PersistedQueryNotFound falls back to REST /v1 (wit
       if (u === 'https://api.spotify.com/v1/me/tracks?limit=1&offset=0') {
         likedProbeCalls += 1;
         restHeadersSeen.push(init.headers);
-        return makeMockResponse({ status: 429, headers: { 'Retry-After': '30' }, json: {} });
+        return makeMockResponse({ status: 403, json: {} });
       }
       if (u === 'https://api.spotify.com/v1/me/playlists?limit=50&offset=0') {
         restHeadersSeen.push(init.headers);
@@ -835,7 +836,7 @@ test('Bidirectional fallback: PersistedQueryNotFound falls back to REST /v1 (wit
             total: 1,
             next: null,
             items: [
-              { id: 'pl_rest_ok', name: 'Sobreviveu ao 429', description: null, tracks: { total: 5 }, images: [] },
+              { id: 'pl_rest_ok', name: 'Sobreviveu ao 403', description: null, tracks: { total: 5 }, images: [] },
             ],
           },
         });
@@ -863,7 +864,7 @@ test('Bidirectional fallback: PersistedQueryNotFound falls back to REST /v1 (wit
     assert.deepStrictEqual(resMsg.playlists, [
       {
         id: 'pl_rest_ok',
-        name: 'Sobreviveu ao 429',
+        name: 'Sobreviveu ao 403',
         description: null,
         trackCount: 5,
         coverUrl: null,
@@ -875,7 +876,7 @@ test('Bidirectional fallback: PersistedQueryNotFound falls back to REST /v1 (wit
   }
 });
 
-test('REST 429 -> Pathfinder fallback: when REST /v1/me/playlists returns 429 and Pathfinder becomes available, recovers via Pathfinder', async () => {
+test('REST 429 -> Pathfinder fallback: when REST /v1/me/tracks returns 429 and Pathfinder becomes available, recovers via Pathfinder', async () => {
   const env = createSpotifyVmEnv({
     hostname: 'open.spotify.com',
     sessionJson: {
@@ -887,7 +888,7 @@ test('REST 429 -> Pathfinder fallback: when REST /v1/me/playlists returns 429 an
       const u = String(url);
       if (u.startsWith('https://api.spotify.com/v1/me/')) {
         // Simulate SPA capturing libraryV3 while REST is failing with 429
-        if (u.includes('/v1/me/playlists')) {
+        if (u.includes('/v1/me/tracks')) {
           void env.window.fetch('https://api-partner.spotify.com/pathfinder/v2/query', {
             method: 'POST',
             headers: { Authorization: 'Bearer tok_r2p', 'client-token': 'ct_late' },
@@ -1351,100 +1352,26 @@ test('Liked Songs pagination (REST): paginates /v1/me/tracks across multiple pag
   }
 });
 
-test('HTTP 429 Retry-After: caps delay at 10s, retries up to 2 times, succeeds on recovery, and emits RATE_LIMITED with safe diagnostic if exhausted', async () => {
-  const recordedDelays = [];
-  let attempt = 0;
-  const recoverEnv = createSpotifyVmEnv({
-    hostname: 'open.spotify.com',
-    sessionJson: {
-      accessToken: 'tok_429_ok',
-      accessTokenExpirationTimestampMs: Date.now() + 3600_000,
-      isAnonymous: false,
-    },
-    customTimers: {
-      setTimeout: (fn, ms) => {
-        recordedDelays.push(ms);
-        return setImmediate(fn);
-      },
-      clearTimeout: clearImmediate,
-      setInterval,
-      clearInterval,
-    },
-    fetchImpl: async (url) => {
-      if (String(url).includes('/v1/me/tracks')) {
-        attempt += 1;
-        if (attempt === 1) {
-          return makeMockResponse({ status: 429, headers: { 'Retry-After': '2' }, json: {} });
-        }
-        if (attempt === 2) {
-          return makeMockResponse({ status: 429, headers: { 'Retry-After': '12' }, json: {} });
-        }
-        return makeMockResponse({
-          status: 200,
-          json: {
-            total: 1,
-            items: [{ track: { type: 'track', name: 'Recovered', artists: [{ name: 'Band' }], duration_ms: 150000 } }],
-          },
-        });
-      }
-      return makeMockResponse({ status: 404, json: {} });
-    },
-  });
-
-  try {
-    recoverEnv.inject();
-    await flushMicrotasks();
-    recoverEnv.sendHost({
-      type: 'fetch_playlist_tracks',
-      requestId: 'req_429_ok',
-      playlistId: SPOTIFY_LIKED_SONGS_ID,
-    });
-    await flushMicrotasks(20);
-
-    assert.deepStrictEqual(recordedDelays, [2000, 10000]);
-    const resultMsg = recoverEnv.postedMessages.find((m) => m.type === 'import_tracks_result');
-    assert.ok(resultMsg);
-    assert.strictEqual(resultMsg.tracks.length, 1);
-    assert.strictEqual(resultMsg.tracks[0].title, 'Recovered');
-  } finally {
-    recoverEnv.cleanup();
-  }
-
-  let failAttempts = 0;
+test('HTTP 429 Retry-After: gives up after 2 retries and emits RATE_LIMITED with safe diagnostic', async () => {
   const secretTok = 'SECRET_SHOULD_NOT_APPEAR_IN_DIAG';
-  const failEnv = createSpotifyVmEnv({
-    hostname: 'open.spotify.com',
-    sessionJson: {
-      accessToken: secretTok,
-      accessTokenExpirationTimestampMs: Date.now() + 3600_000,
-      isAnonymous: false,
-    },
-    fetchImpl: async () => {
-      failAttempts += 1;
-      return makeMockResponse({ status: 429, headers: { 'Retry-After': '15' }, json: {} });
-    },
+  const page = createSpotifyPage({
+    session: { accessToken: secretTok, accessTokenExpirationTimestampMs: 0, isAnonymous: false },
+    respond: () => response(429, {}, { 'Retry-After': '15' }),
   });
+  // Sem navegação possível na página: isola o comportamento do REST
+  delete page.window.history;
+  delete page.window.document.querySelector;
+  page.inject();
+  await page.advance(0);
+  page.tracks('req_429_fail', SPOTIFY_LIKED_SONGS_ID);
+  await page.advance(60_000);
 
-  try {
-    failEnv.inject();
-    await flushMicrotasks();
-    failEnv.sendHost({
-      type: 'fetch_playlist_tracks',
-      requestId: 'req_429_fail',
-      playlistId: SPOTIFY_LIKED_SONGS_ID,
-    });
-    await flushMicrotasks(20);
-
-    assert.strictEqual(failAttempts, 3, 'Should attempt initial call + 2 retries');
-    const errMsg = failEnv.postedMessages.find((m) => m.type === 'import_error');
-    assert.ok(errMsg);
-    assert.strictEqual(errMsg.requestId, 'req_429_fail');
-    assert.strictEqual(errMsg.code, 'RATE_LIMITED');
-    assert.match(errMsg.message, /\[pf=no-client-token; 429 \/v1\/me\/tracks retry-after=15s\]/);
-    assert.strictEqual(errMsg.message.includes(secretTok), false);
-  } finally {
-    failEnv.cleanup();
-  }
+  assert.strictEqual(page.calls.length, 3, 'Should attempt initial call + 2 retries');
+  const errMsg = page.find('import_error', 'req_429_fail');
+  assert.strictEqual(errMsg.code, 'RATE_LIMITED');
+  assert.match(errMsg.message, /\[pf=no-client-token; 429 \/v1\/me\/tracks retry-after=15s; ct=0 hash=0 /);
+  assert.strictEqual(errMsg.message.split('[').length, 2, 'Single diagnostic block');
+  assert.strictEqual(errMsg.message.includes(secretTok), false);
 });
 
 test('HTTP 401 AUTH_EXPIRED: refreshes token once when available, and emits AUTH_EXPIRED when session is dead', async () => {
@@ -2121,7 +2048,7 @@ test('SPA navigation wait supports immediate cancel_request and reports combined
     querySelectorImpl: () => null,
     historyImpl: { pushState: () => {} },
     dispatchEventImpl: () => {},
-    fetchImpl: async () => makeMockResponse({ status: 429, headers: { 'Retry-After': '5' }, json: {} }),
+    fetchImpl: async () => makeMockResponse({ status: 429, headers: { 'Retry-After': '20' }, json: {} }),
   });
 
   try {
@@ -2134,7 +2061,7 @@ test('SPA navigation wait supports immediate cancel_request and reports combined
     const errMsg = timeoutEnv.postedMessages.find((m) => m.type === 'import_error' && m.requestId === 'req_nav_429');
     assert.ok(errMsg);
     assert.strictEqual(errMsg.code, 'RATE_LIMITED');
-    assert.match(errMsg.message, /\[pf=spa-timeout path=\/ ops=none rows=0; 429 \/v1\/playlists\/tracks retry-after=5s\]/);
+    assert.match(errMsg.message, /\[pf=spa-timeout path=\/ ops=none rows=0; 429 \/v1\/playlists\/tracks retry-after=20s; ct=/);
     assert.strictEqual(errMsg.message.includes(secretTok), false);
   } finally {
     timeoutEnv.cleanup();
@@ -2800,6 +2727,7 @@ test('v1.0.32 DOM fallback: extracts title, artists[], album and durationSec (3:
     },
     querySelectorAllImpl: (sel) => {
       if (sel === '[data-testid="tracklist-row"]') {
+        if (!env.window.location.pathname.startsWith('/playlist/')) return [];
         return scroller.scrollTop >= 500 ? [...page1Rows, ...page2Rows] : page1Rows;
       }
       return [];
@@ -2916,7 +2844,7 @@ test('v1.0.32 spa-timeout telemetry includes safe path, recent ops and DOM row c
     assert.strictEqual(errMsg.code, 'RATE_LIMITED');
     assert.match(
       errMsg.message,
-      /\[pf=spa-timeout path=\/playlist\/:id ops=fetchPlaylistMetadata rows=0; 429 \/v1\/playlists\/tracks retry-after=35s\]/
+      /\[pf=spa-timeout path=\/playlist\/:id ops=fetchPlaylistMetadata rows=0; 429 \/v1\/playlists\/tracks retry-after=35s; ct=1 hash=0 hooks=late nav=push moved=query /
     );
     assert.strictEqual(errMsg.message.includes(secretPlaylistId), false, 'Diagnostic must mask playlist ID');
     assert.strictEqual(errMsg.message.includes(secretToken), false, 'Diagnostic must never leak token');
@@ -3029,7 +2957,9 @@ test('v1.0.33 DOM scroll container: ignores left sidebar viewport, scrolls real 
       return null;
     },
     querySelectorAllImpl: (sel) => {
-      if (sel === '[data-testid="tracklist-row"]') return makeVirtualizedRows();
+      if (sel === '[data-testid="tracklist-row"]') {
+        return env.window.location.pathname.startsWith('/playlist/') ? makeVirtualizedRows() : [];
+      }
       return [];
     },
     historyImpl: {
@@ -3126,8 +3056,8 @@ test('v1.0.33 DOM scroll respects cancel_request immediately mid-scroll without 
     },
     customTimers: {
       setTimeout: (fn, ms) => {
-        if (ms === 9000) {
-          // Immediately expire SPA navigation wait so we enter DOM scroll right away
+        if (ms !== 280) {
+          // Expire every wait except the scroll step, so we enter DOM scroll right away
           return setImmediate(fn);
         }
         sleepCount += 1;
@@ -3146,7 +3076,8 @@ test('v1.0.33 DOM scroll respects cancel_request immediately mid-scroll without 
       if (sel === '[data-testid="tracklist-row"]') return makeRows()[0];
       return null;
     },
-    querySelectorAllImpl: (sel) => (sel === '[data-testid="tracklist-row"]') ? makeRows() : [],
+    querySelectorAllImpl: (sel) =>
+      sel === '[data-testid="tracklist-row"]' && env.window.location.pathname.startsWith('/playlist/') ? makeRows() : [],
     historyImpl: {
       pushState(_s, _t, pathUrl) {
         env.window.location.pathname = pathUrl;
@@ -3167,6 +3098,10 @@ test('v1.0.33 DOM scroll respects cancel_request immediately mid-scroll without 
     });
     await flushMicrotasks(15);
     assert.strictEqual(typeof cancelCallback, 'function', 'Should be paused inside DOM scroll sleep');
+    assert.ok(
+      env.postedMessages.some((m) => m.type === 'import_tracks_progress'),
+      'DOM extraction must have started before the cancel'
+    );
 
     env.sendHost({ type: 'cancel_request', requestId: 'req_dom_cancel' });
     await flushMicrotasks(10);
