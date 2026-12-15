@@ -27,9 +27,10 @@ export const SPOTIFY_IMPORT_SOURCE: ExternalImportSource = {
 
 /**
  * Script ES2019 auto-contido injetado na WebView interativa do Spotify (beforeContentLoaded + fallback onLoadEnd).
- * Captura passivamente headers/hashes/libraryV3/playlistV2 da SPA. As faixas são lidas direto do Pathfinder
+ * Captura passivamente headers/hashes/libraryV3/playlistV2 da SPA. Playlists e faixas são lidas direto do Pathfinder
  * GraphQL, com o hash obtido (nesta ordem) do tráfego da SPA, do runtime do bundler, do texto do bundle ou
  * de valores embutidos; navegação da SPA e leitura do DOM são fallback, e o REST /v1 é o último recurso.
+ * A listagem dá antes uma tolerância curta para a SPA consultar libraryV3 e, se ela o fizer, usa a resposta dela.
  * Pathfinder e REST respeitam, cada um, um cooldown compartilhado entre pedidos (Retry-After).
  * Mantém tokens exclusivamente em memória local da página (nunca persiste nem vaza ao host).
  */
@@ -50,6 +51,10 @@ var PAGE_DELAY_MS=180,MAX_POLLS=12,MAX_UNVERIFIED_POLLS=240,VERIFY_BACKOFF_MS=50
 var SPA_NAV_TIMEOUT_MS=9000,SPA_NAV_POLL_MS=250,SPA_NAV_NUDGE_MS=1500,CACHE_TTL_MS=60000;
 var FAIL_FAST_RETRY_SEC=15,DOM_SCROLL_STEPS=500,DOM_SCROLL_DELAY_MS=280;
 var LIBRARY_WAIT_MS=12000,LIBRARY_PROVOKE_MS=4000,DOM_ROWS_WAIT_MS=12000;
+// Contada a partir do client-token: folga para a SPA, já montada, consultar libraryV3 antes da consulta direta
+var SPA_LIBRARY_GRACE_MS=1500;
+// Teto de cada consulta da listagem: sem ele, uma conexão pendurada deixaria o app sem resposta
+var LIST_FETCH_MS=20000;
 var RUNTIME_WAIT_MS=2000,BUNDLE_WAIT_MS=8000;
 var REQ_BUDGET_MS=55000,REQ_RESERVE_MS=5000,MAX_ERR_LEN=300;
 var PLAYLIST_OPS=['fetchPlaylistContents','fetchPlaylist','fetchPlaylistWithGatedEntityRelations'];
@@ -57,10 +62,12 @@ var HASH_SOURCES=['spa','runtime','bundle','fixed'];
 // Observados no web player em dez/2026. Último recurso: ficam obsoletos quando o Spotify muda a consulta.
 var FIXED_PLAYLIST_HASH='9d10e82a075b6d371a5a8161fc8b1b802ca55971d52bb79d127a0251a432c57e';
 var FIXED_LIKED_HASH='087278b20b743578a6262c2b0b4bcd20d879c503cc359a2285baf083ef944240';
+var FIXED_TRACKS={fetchPlaylistContents:FIXED_PLAYLIST_HASH,fetchPlaylist:FIXED_PLAYLIST_HASH,fetchLibraryTracks:FIXED_LIKED_HASH};
+var FIXED_LIBRARY={libraryV3:'83c39c86ce0bd2f045ba068154ef1bf7a75483951fa1c7f1bf28a77b9540f38c'};
 
 var nativeFetch=typeof window.fetch==='function'?window.fetch.bind(window):null;
 var accessToken=null,accessTokenExp=0,capturedBearer=null,lastRejectedBearer=null;
-var capturedClient=null,capturedPlatform='WebPlayer',capturedVersion=null;
+var capturedClient=null,clientSeenAt=0,capturedPlatform='WebPlayer',capturedVersion=null;
 var pathfinderUrl=DEFAULT_PF_URL;
 var capturedHashes=Object.create(null);
 // Um mapa operação->hash por fonte; a ordem de preferência é HASH_SOURCES
@@ -82,7 +89,7 @@ var spaNavWakeups=Object.create(null);
 var cancelledIds=new Set(),cancelWakeups=Object.create(null);
 var waiters=Object.create(null),reqDeadlines=Object.create(null);
 var restBlockedUntil=0,pfBlockedUntil=0,nextVerifyAt=0;
-var inFlightLibrary=0,libraryProvoked=false;
+var inFlightLibrary=0,libraryAskedAt=0,libraryProvoked=false;
 var knownPlaylistNames=Object.create(null);
 var spaNav=null;
 var hooksTiming='none',spaPfSeen=0,ownPfCalls=0,lastPfHttp='none';
@@ -240,6 +247,13 @@ function readHeader(headers,lower){
   return null;
 }
 
+function setClientToken(raw){
+  var t=String(raw||'').trim();
+  if(!t)return;
+  if(!capturedClient)clientSeenAt=Date.now();
+  capturedClient=t;
+}
+
 function isSpotifyApiHostUrl(u){return u.indexOf(API+'/')===0||u.indexOf(PARTNER+'/')===0;}
 function isPathfinderUrl(u){return typeof u==='string'&&u.indexOf(PARTNER+'/pathfinder/')===0;}
 
@@ -251,8 +265,7 @@ function captureHeaders(urlStr,headers){
     var t=auth.replace(/^Bearer\\s+/i,'').trim();
     if(t){capturedBearer=t;reqBearer=t;}
   }
-  var ct=readHeader(headers,'client-token');
-  if(ct&&ct.trim())capturedClient=ct.trim();
+  setClientToken(readHeader(headers,'client-token'));
   var ap=readHeader(headers,'app-platform');
   if(ap&&ap.trim())capturedPlatform=ap.trim();
   var av=readHeader(headers,'spotify-app-version');
@@ -353,7 +366,7 @@ function handleObservedSpaResponse(urlStr,pfMeta,reqBearer,data){
   if(!data||typeof data!=='object')return;
   if(urlStr.indexOf('https://clienttoken.spotify.com/')===0){
     var gtok=data.granted_token&&typeof data.granted_token.token==='string'?data.granted_token.token.trim():'';
-    if(gtok){capturedClient=gtok;wakeWaiters();}
+    if(gtok){setClientToken(gtok);wakeWaiters();}
     return;
   }
   if(urlStr.indexOf('/get_access_token')!==-1||urlStr.indexOf('/api/token')!==-1){
@@ -504,7 +517,7 @@ function installInterceptors(){
     window.fetch=function(input,init){
       var u='',reqBearer=null,pfMeta=null,reqMetaPromise=null,libPending=false,settled=false;
       var markLibrary=function(){
-        if(!libPending&&!settled&&pfMeta&&pfMeta.op==='libraryV3'){libPending=true;inFlightLibrary+=1;}
+        if(!libPending&&!settled&&pfMeta&&pfMeta.op==='libraryV3'){libPending=true;inFlightLibrary+=1;libraryAskedAt=Date.now();}
       };
       try{
         u=typeof input==='string'?input:input&&typeof input.url==='string'?input.url:String(input||'');
@@ -573,7 +586,7 @@ function installInterceptors(){
               if(l==='authorization'&&/^Bearer\\s+/i.test(val)){
                 var tok=val.replace(/^Bearer\\s+/i,'').trim();
                 if(tok){capturedBearer=tok;this.__sonaryBearer=tok;}
-              }else if(l==='client-token'&&val.trim())capturedClient=val.trim();
+              }else if(l==='client-token')setClientToken(val);
               else if(l==='app-platform'&&val.trim())capturedPlatform=val.trim();
               else if(l==='spotify-app-version'&&val.trim())capturedVersion=val.trim();
             }
@@ -686,10 +699,9 @@ function discoverWebpackHashes(){
 
 function isChunkGlobal(name){return name.indexOf('webpackChunk')===0||name.indexOf('rspackChunk')===0;}
 
-// Só os hashes das consultas de faixas: a listagem continua esperando o libraryV3 da própria SPA
-function scanTrackHashes(src,target){
-  if(typeof src!=='string'||(src.indexOf('fetchPlaylist')===-1&&src.indexOf('fetchLibraryTracks')===-1))return;
-  var re=/"(fetchPlaylistContents|fetchPlaylist|fetchPlaylistWithGatedEntityRelations|fetchLibraryTracks)","query","([a-f0-9]{64})"/g,m;
+function scanOpHashes(src,target){
+  if(typeof src!=='string'||(src.indexOf('fetchPlaylist')===-1&&src.indexOf('fetchLibraryTracks')===-1&&src.indexOf('libraryV3')===-1))return;
+  var re=/"(libraryV3|fetchPlaylistContents|fetchPlaylist|fetchPlaylistWithGatedEntityRelations|fetchLibraryTracks)","query","([a-f0-9]{64})"/g,m;
   while((m=re.exec(src))!==null){if(!target[m[1]])target[m[1]]=m[2];}
 }
 
@@ -700,10 +712,11 @@ function readRuntimeModules(req){
     if(!mods)return;
     var keys=Object.keys(mods);
     for(var i=0;i<keys.length;i+=1){
-      if(typeof mods[keys[i]]==='function')scanTrackHashes(Function.prototype.toString.call(mods[keys[i]]),hashesBy.runtime);
+      if(typeof mods[keys[i]]==='function')scanOpHashes(Function.prototype.toString.call(mods[keys[i]]),hashesBy.runtime);
     }
   }catch(_){}
-  // Outro runtime da página, sem essas consultas, não encerra a espera pelo do web player
+  // Outro runtime da página, sem essas consultas, não encerra a espera pelo do web player. Só vale para as faixas:
+  // a listagem espera pelo próprio hash de libraryV3 (ver prepareLibraryOp)
   if(hashesBy.runtime.fetchPlaylist||hashesBy.runtime.fetchPlaylistContents||hashesBy.runtime.fetchLibraryTracks)runtimeRead=true;
   wakeWaiters();
 }
@@ -733,19 +746,22 @@ function findBundleUrl(){
   return '';
 }
 
-// Uma única leitura por página, sem token nem cookies. Qualquer falha só passa a vez à próxima fonte.
+// Uma única leitura por página, sem token nem cookies. Qualquer falha só passa a vez à próxima fonte; como a listagem e
+// as faixas dividem esta leitura, sem o texto (script ausente ou falha de rede) um pedido posterior pode tentar de novo.
 function loadBundleHashes(reqId){
   if(!bundleState){
     var url=nativeFetch?findBundleUrl():'';
-    bundleState=url?'loading':'done';
     if(url){
-      var finish=function(){bundleState='done';wakeWaiters();};
+      bundleState='loading';
       nativeFetch(url,{method:'GET',credentials:'omit'}).then(function(res){
         return res&&res.ok?res.text():'';
-      }).then(function(src){scanTrackHashes(src,hashesBy.bundle);}).then(finish,finish);
+      }).then(function(src){
+        scanOpHashes(src,hashesBy.bundle);
+        bundleState=src?'done':'';
+      }).catch(function(){bundleState='';}).then(wakeWaiters);
     }
   }
-  return waitUntil(reqId,Math.min(BUNDLE_WAIT_MS,timeLeft(reqId)-REQ_RESERVE_MS),POLL_MS,function(){return bundleState==='done';});
+  return waitUntil(reqId,Math.min(BUNDLE_WAIT_MS,timeLeft(reqId)-REQ_RESERVE_MS),POLL_MS,function(){return bundleState!=='loading';});
 }
 
 // Primeira fonte com um hash ainda não rejeitado: {hash,src} ou null
@@ -883,13 +899,29 @@ async function respectPfBlock(label,reqId){
   await sleepCancel(left+RETRY_PAD_MS,reqId);
 }
 
-async function fetchWithAuthAndRetry(url,method,body,reqId,label,max429){
+// Com capMs, limita a espera por p a esse teto e ao prazo do pedido, e a torna cancelável. Sem capMs, devolve p.
+async function bounded(p,reqId,capMs,label){
+  if(!capMs)return p;
+  var out=null;
+  p.then(function(v){out={val:v};wakeWaiters();},function(e){out={err:e};wakeWaiters();});
+  await waitUntil(reqId,Math.min(capMs,timeLeft(reqId)-REQ_RESERVE_MS),POLL_MS,function(){return out;});
+  if(!out)throw makeTimeoutErr(label);
+  if(out.err)throw out.err;
+  return out.val;
+}
+function makeTimeoutErr(label){
+  var e=makeErr('EXTRACTION_FAILED','O Spotify demorou a responder.','timeout '+label);
+  e.timedOut=true;
+  return e;
+}
+
+async function fetchWithAuthAndRetry(url,method,body,reqId,label,max429,capMs){
   checkCancel(reqId);
   if(!nativeFetch)throw makeErr('EXTRACTION_FAILED','Ambiente WebView sem suporte a fetch.');
   var isRest=isSafeApiUrl(url);
   checkRestBlock(isRest,label);
   if(!isRest)await respectPfBlock(label,reqId);
-  var tok=await ensureToken(false);
+  var tok=await bounded(ensureToken(false),reqId,capMs,label);
   checkCancel(reqId);
   if(!tok)throw makeErr('AUTH_EXPIRED','Sua sessão do Spotify expirou. Faça login novamente.');
 
@@ -899,16 +931,20 @@ async function fetchWithAuthAndRetry(url,method,body,reqId,label,max429){
   while(true){
     checkCancel(reqId);
     checkRestBlock(isRest,label);
+    if(capMs&&timeLeft(reqId)<=REQ_RESERVE_MS)throw makeTimeoutErr(label);
     if(!isRest)ownPfCalls+=1;
     var res;
     try{
       var init={method:method,headers:buildAuthHeaders(tok,isPost)};
       if(isPost&&body!==undefined)init.body=body;
-      res=await nativeFetch(url,init);
-    }catch(_){
-      if(!isRest)lastPfHttp='own:net';
+      res=await bounded(nativeFetch(url,init),reqId,capMs,label);
+    }catch(netErr){
+      if(!isRest)lastPfHttp=netErr&&netErr.timedOut?'own:timeout':'own:net';
       checkCancel(reqId);
-      throw makeErr('EXTRACTION_FAILED','Falha de rede ao consultar o Spotify.','net '+label);
+      if(netErr&&netErr.timedOut)throw netErr;
+      var downErr=makeErr('EXTRACTION_FAILED','Falha de rede ao consultar o Spotify.','net '+label);
+      downErr.netDown=true;
+      throw downErr;
     }
     if(!isRest)lastPfHttp='own:'+Number(res.status||0);
     var ra=res.status===429?parseRetryAfter(res.headers):null;
@@ -918,7 +954,7 @@ async function fetchWithAuthAndRetry(url,method,body,reqId,label,max429){
     if(res.status===401){
       if(!authRetried){
         authRetried=true;
-        var prev=tok;tok=await ensureToken(true);checkCancel(reqId);
+        var prev=tok;tok=await bounded(ensureToken(true),reqId,capMs,label);checkCancel(reqId);
         if(tok&&tok!==prev)continue;
       }
       accessToken=null;accessTokenExp=0;
@@ -935,17 +971,18 @@ async function fetchWithAuthAndRetry(url,method,body,reqId,label,max429){
       throw makeRateLimitErr(diag,ra.ms);
     }
     var json=null;
-    try{json=await res.json();}catch(_){json=null;}
+    try{json=await bounded(res.json(),reqId,capMs,label);}
+    catch(bodyErr){if(bodyErr&&(bodyErr.__cancelled||bodyErr.timedOut))throw bodyErr;json=null;}
     return {ok:Boolean(res.ok),status:Number(res.status||0),data:json};
   }
 }
 
-async function apiGet(url,reqId,pathLabel,max429){
+async function apiGet(url,reqId,pathLabel,max429,capMs){
   if(!isSafeApiUrl(url))throw makeErr('EXTRACTION_FAILED','URL da API do Spotify fora do escopo permitido.');
-  return fetchWithAuthAndRetry(url,'GET',undefined,reqId,pathLabel||'/v1',max429);
+  return fetchWithAuthAndRetry(url,'GET',undefined,reqId,pathLabel||'/v1',max429,capMs);
 }
 
-async function pathfinderQuery(opName,variables,reqId,knownHash){
+async function pathfinderQuery(opName,variables,reqId,knownHash,capMs){
   checkCancel(reqId);
   var hash=knownHash||getOpHash(opName);
   if(!hash)throw makeErr('EXTRACTION_FAILED','Operação Pathfinder indisponível.','pathfinder '+opName+' missing-hash');
@@ -955,7 +992,7 @@ async function pathfinderQuery(opName,variables,reqId,knownHash){
     operationName:opName,
     extensions:{persistedQuery:{version:1,sha256Hash:hash}}
   });
-  var res=await fetchWithAuthAndRetry(targetUrl,'POST',payload,reqId,'pathfinder/'+opName,MAX_429_RETRIES);
+  var res=await fetchWithAuthAndRetry(targetUrl,'POST',payload,reqId,'pathfinder/'+opName,MAX_429_RETRIES,capMs);
   var json=res.data;
   if(json&&Array.isArray(json.errors)&&json.errors.length>0&&!json.data){
     var msg0=String((json.errors[0]&&json.errors[0].message)||'');
@@ -1200,17 +1237,41 @@ function buildLibraryV3Vars(offset){
     copy.limit=PL_LIMIT;
     return copy;
   }
+  // Mesmos nomes e valores do web player de dez/2026, que omite expandedFolders com flatten. Nele, flatten só
+  // acompanha uma busca por texto; aqui serve para trazer também as playlists guardadas em pastas.
   return {
-    filters:['Playlists'],order:null,textFilter:'',
-    features:['LIKED_SONGS','YOUR_EPISODES_V2','PRERELEASES','EVENTS'],
-    limit:PL_LIMIT,offset:offset,flatten:true,expandedFolders:[],
+    filters:['Playlists'],order:null,textFilter:null,
+    features:['LIKED_SONGS','YOUR_EPISODES_V2','PRERELEASES','PRERELEASES_V2','EVENTS'],
+    limit:PL_LIMIT,offset:offset,flatten:true,
     folderUri:null,includeFoldersWhenFlattening:true
   };
 }
 
-async function listPlaylistsViaPathfinder(reqId){
+function hasCachedLibrary(){return Boolean(cachedLibraryV3&&cachedLibraryV3.offset===0);}
+
+function resolveLibraryOp(skipSrc){
+  var found=findOpHash('libraryV3',skipSrc);
+  if(!found){armRuntimes();discoverWebpackHashes();found=findOpHash('libraryV3',skipSrc);}
+  return found;
+}
+
+// Hash para consultar libraryV3: {hash,src} ou null. Com useCache, para assim que a resposta da SPA chegar
+// e, se a consulta dela estiver em andamento, espera por ela em vez de duplicá-la.
+async function prepareLibraryOp(reqId,skipSrc,useCache){
+  var op=await prepareOp(reqId,function(){
+    return useCache&&hasCachedLibrary()?{cached:true}:resolveLibraryOp(skipSrc);
+  },skipSrc,function(){return Boolean(hashesBy.runtime.libraryV3);},FIXED_LIBRARY);
+  if(useCache&&inFlightLibrary>0){
+    var left=Math.min(libraryAskedAt+LIBRARY_WAIT_MS-Date.now(),timeLeft(reqId)-REQ_RESERVE_MS);
+    await waitUntil(reqId,left,POLL_MS,function(){return hasCachedLibrary()||inFlightLibrary===0;});
+  }
+  return op;
+}
+
+async function listPlaylistsViaPathfinder(reqId,trace){
   var out=[],likedItem=null,seenIds=new Set();
   var offset=0,totalCount=Infinity,pages=0;
+  var opInfo=null,skipSrc=Object.create(null),staleErr=null;
 
   function ingestLibItems(items){
     for(var i=0;i<items.length&&out.length<MAX_PLAYLISTS;i+=1){
@@ -1222,22 +1283,40 @@ async function listPlaylistsViaPathfinder(reqId){
     }
   }
 
-  if(cachedLibraryV3&&cachedLibraryV3.offset===0&&Array.isArray(cachedLibraryV3.items)){
-    pages+=1;
+  function takeCachedPage(){
+    if(pages>0||!hasCachedLibrary())return false;
+    pages+=1;trace.usedCache=true;
     ingestLibItems(cachedLibraryV3.items);
     totalCount=cachedLibraryV3.totalCount||cachedLibraryV3.items.length;
     offset=cachedLibraryV3.items.length;
+    return true;
   }
+  takeCachedPage();
 
   while(offset<totalCount&&out.length<MAX_PLAYLISTS&&pages<25){
     checkCancel(reqId);
-    if(!getOpHash('libraryV3')){
-      if(pages>0)break;
-      throw makeErr('EXTRACTION_FAILED','Hash libraryV3 indisponível.','pathfinder libraryV3 missing-hash');
+    if(!opInfo){
+      opInfo=await prepareLibraryOp(reqId,skipSrc,pages===0);
+      if(takeCachedPage()){opInfo=null;continue;}
+      if(!opInfo){
+        if(staleErr)throw staleErr;
+        if(pages>0)break;
+        throw makeErr('EXTRACTION_FAILED','Hash libraryV3 indisponível.','pathfinder libraryV3 missing-hash');
+      }
+      trace.hsrc=opInfo.src;
     }
     if(pages>0)await sleepCancel(PAGE_DELAY_MS,reqId);
     pages+=1;
-    var data=await pathfinderQuery('libraryV3',buildLibraryV3Vars(offset),reqId);
+    var data;
+    try{
+      data=await pathfinderQuery('libraryV3',buildLibraryV3Vars(offset),reqId,opInfo.hash,LIST_FETCH_MS);
+    }catch(err){
+      if(!err||!err.persistedNotFound)throw err;
+      // Hash recusado: repete a mesma página com a próxima fonte, cada uma no máximo uma vez
+      skipSrc[opInfo.src]=true;
+      staleErr=err;opInfo=null;pages-=1;
+      continue;
+    }
     var lib=data&&data.me&&data.me.libraryV3;
     if(!lib||!Array.isArray(lib.items)){
       if(pages===1)throw makeErr('EXTRACTION_FAILED','Resposta libraryV3 inesperada.','pathfinder libraryV3 invalid');
@@ -1260,7 +1339,7 @@ async function listPlaylistsViaRest(reqId){
 
   // Um 403 em /v1/me/tracks?limit=1 não aborta a listagem; um 429 sim, para não insistir em /v1 durante o bloqueio
   try{
-    var liked=await apiGet(API+'/v1/me/tracks?limit=1&offset=0',reqId,'/v1/me/tracks',0);
+    var liked=await apiGet(API+'/v1/me/tracks?limit=1&offset=0',reqId,'/v1/me/tracks',0,LIST_FETCH_MS);
     if(liked.ok&&liked.data&&typeof liked.data.total==='number'&&liked.data.total>0){
       out.push({id:LIKED_ID,name:'Músicas Curtidas',description:null,trackCount:Math.floor(liked.data.total),coverUrl:null,isLikedSongs:true});
       seenIds.add(LIKED_ID);
@@ -1276,7 +1355,7 @@ async function listPlaylistsViaRest(reqId){
     seenUrls.add(next);
     if(pages>0)await sleepCancel(PAGE_DELAY_MS,reqId);
     pages+=1;
-    var res=await apiGet(next,reqId,'/v1/me/playlists');
+    var res=await apiGet(next,reqId,'/v1/me/playlists',undefined,LIST_FETCH_MS);
     if(!res.ok||!res.data||typeof res.data!=='object'){
       if(pages===1)throw makeErr('EXTRACTION_FAILED','Não foi possível listar suas playlists no Spotify.','HTTP '+res.status+' /v1/me/playlists');
       break;
@@ -1296,18 +1375,17 @@ async function listPlaylistsViaRest(reqId){
   return out;
 }
 
-function hasLibraryCapability(){
-  return Boolean((cachedLibraryV3&&cachedLibraryV3.offset===0)||(capturedClient&&getOpHash('libraryV3')));
-}
+function canTryLibrary(){return Boolean(capturedClient||hasCachedLibrary());}
 
-// import_ready costuma sair antes do libraryV3 da SPA: aguarda a resposta dela (ou client-token + hash) em vez de ir ao REST
+// import_ready costuma sair antes do libraryV3 da SPA. Espera a resposta dela ou, passada a tolerância desde o
+// client-token sem consulta em andamento, libera a consulta direta: o hash é obtido depois, por prepareLibraryOp()
 function waitForLibrary(reqId){
   return waitUntil(reqId,LIBRARY_WAIT_MS,POLL_MS,function(){
-    if(cachedLibraryV3&&cachedLibraryV3.offset===0)return true;
-    return inFlightLibrary===0&&hasLibraryCapability();
+    if(hasCachedLibrary())return true;
+    return Boolean(capturedClient)&&inFlightLibrary===0&&Date.now()-clientSeenAt>=SPA_LIBRARY_GRACE_MS;
   },function(elapsed){
-    if(elapsed<LIBRARY_PROVOKE_MS||libraryProvoked||inFlightLibrary>0||!canAttemptSpaNavigation())return;
-    // Uma única navegação: qualquer consulta da SPA revela o client-token, mesmo se a biblioteca já estava em cache nela
+    if(elapsed<LIBRARY_PROVOKE_MS||capturedClient||libraryProvoked||inFlightLibrary>0||!canAttemptSpaNavigation())return;
+    // Uma única navegação, só para revelar o client-token: qualquer consulta da SPA o traz
     libraryProvoked=true;
     beginSpaNavigation(LIKED_ID,LIKED_ID,true);
   });
@@ -1320,34 +1398,46 @@ function postPlaylists(reqId,list){
 }
 
 async function listPlaylists(reqId){
-  var pfReason='',triedPf=false;
-  await waitForLibrary(reqId);
-  if(hasLibraryCapability()){
-    triedPf=true;
+  var pfReason='lib-timeout',pfErr=null,trace={hsrc:'',usedCache:false},startedAt=Date.now();
+  // A SPA pode consultar libraryV3 depois da consulta direta: dá a ela o que resta de LIBRARY_WAIT_MS neste pedido
+  function waitForSpaLibrary(){
+    return waitUntil(reqId,startedAt+LIBRARY_WAIT_MS-Date.now(),POLL_MS,hasCachedLibrary);
+  }
+  async function tryPathfinder(){
     try{
-      postPlaylists(reqId,await listPlaylistsViaPathfinder(reqId));
-      return;
+      var list=await listPlaylistsViaPathfinder(reqId,trace);
+      // Lista vazia só é aceita se a SPA não trouxer outra resposta
+      if(list.length===0&&!trace.usedCache&&await waitForSpaLibrary())list=await listPlaylistsViaPathfinder(reqId,trace);
+      postPlaylists(reqId,list);
+      return true;
     }catch(err){
       if(err&&(err.__cancelled||err.code==='AUTH_EXPIRED'))throw err;
+      pfErr=err;
       pfReason=(err&&err.diag)||'pf-failed';
+      return false;
     }
-  }else pfReason='lib-timeout';
+  }
+  // Depois de uma falha, só vale repetir se a resposta da SPA chegou nesse meio-tempo
+  function canRetry(){return pfErr?!trace.usedCache&&hasCachedLibrary():canTryLibrary();}
+
+  await waitForLibrary(reqId);
+  if(canRetry()&&await tryPathfinder())return;
+  if(pfErr&&!trace.usedCache)await waitForSpaLibrary();
+  if(canRetry()&&await tryPathfinder())return;
 
   try{
     postPlaylists(reqId,await listPlaylistsViaRest(reqId));
   }catch(restErr){
     if(restErr&&(restErr.__cancelled||restErr.code==='AUTH_EXPIRED'))throw restErr;
-    if(!triedPf&&hasLibraryCapability()){
-      try{
-        postPlaylists(reqId,await listPlaylistsViaPathfinder(reqId));
-        return;
-      }catch(lateErr){
-        if(lateErr&&(lateErr.__cancelled||lateErr.code==='AUTH_EXPIRED'))throw lateErr;
-        pfReason=(lateErr&&lateErr.diag)||'pf-failed';
-      }
-    }
-    var libHash=getOpHash('libraryV3')?findOpHash('libraryV3'):null;
-    throw attachPfDiag(restErr,pfReason,Boolean(libHash),libHash&&libHash.src);
+    // O client-token ou a resposta da SPA pode ter chegado durante o REST
+    if(canRetry()&&await tryPathfinder())return;
+    // O prazo do /v1 não diz quando a biblioteca vai carregar: só o do próprio Pathfinder vale como espera
+    var slow=!pfErr||pfErr.timedOut||pfErr.netDown;
+    var mainErr=pfErr&&pfErr.code==='RATE_LIMITED'?pfErr:makeErr('EXTRACTION_FAILED',slow
+      ?'O Spotify demorou a carregar sua biblioteca. Verifique a conexão e tente novamente.'
+      :'Não foi possível carregar sua biblioteca do Spotify. Tente novamente.');
+    var found=findOpHash('libraryV3');
+    throw attachPfDiag(restErr,pfReason,Boolean(found),trace.hsrc||(found&&found.src),mainErr);
   }
 }
 
@@ -1382,12 +1472,12 @@ function resolvePathfinderTrackOp(isLiked,skipSrc,skipOps){
   return null;
 }
 
-// Percorre as fontes em ordem, esperando o runtime e o bundle por prazo curto
-async function prepareTrackOp(reqId,isLiked,skipSrc,skipOps){
-  var find=function(){return resolvePathfinderTrackOp(isLiked,skipSrc,skipOps);};
+// Percorre as fontes em ordem, esperando o runtime e o bundle por prazo curto. find() devolve a operação utilizável agora;
+// runtimeDone() diz se o runtime já forneceu o que tinha para ela; fixed são os hashes embutidos só desta operação.
+async function prepareOp(reqId,find,skipSrc,runtimeDone,fixed){
   var found=find();
   if(!found&&!skipSrc.runtime&&!skipSrc.bundle&&!skipSrc.fixed){
-    await waitUntil(reqId,RUNTIME_WAIT_MS,POLL_MS,function(){return runtimeRead||Boolean(find());});
+    await waitUntil(reqId,RUNTIME_WAIT_MS,POLL_MS,function(){return runtimeDone()||Boolean(find());});
     found=find();
   }
   if(!found&&!skipSrc.bundle&&!skipSrc.fixed){
@@ -1395,11 +1485,14 @@ async function prepareTrackOp(reqId,isLiked,skipSrc,skipOps){
     found=find();
   }
   if(!found&&!skipSrc.fixed){
-    hashesBy.fixed.fetchPlaylistContents=hashesBy.fixed.fetchPlaylist=FIXED_PLAYLIST_HASH;
-    hashesBy.fixed.fetchLibraryTracks=FIXED_LIKED_HASH;
+    Object.assign(hashesBy.fixed,fixed);
     found=find();
   }
   return found||null;
+}
+function prepareTrackOp(reqId,isLiked,skipSrc,skipOps){
+  return prepareOp(reqId,function(){return resolvePathfinderTrackOp(isLiked,skipSrc,skipOps);},skipSrc,
+    function(){return runtimeRead;},FIXED_TRACKS);
 }
 
 function hasPathfinderTracksCapability(isLiked,cacheKey){
@@ -2125,7 +2218,10 @@ function attachPfDiag(restErr,pfReason,hasHash,hashSrc,pfErr){
   // Com o Pathfinder consultado, o 429 do /v1 só entra no diagnóstico: esperar o prazo dele não resolveria nada
   var main=pfErr&&(restErr.code==='RATE_LIMITED'||pfErr.code==='RATE_LIMITED')?pfErr:restErr;
   var baseMsg=String(main.message||'Falha ao ler dados do Spotify.').replace(/\\s*\\[[^\\]]*\\]$/,'');
-  var tail=(restErr.diag?'; '+restErr.diag:'')+'; '+buildSignals(hasHash,hashSrc);
+  var restDiag=restErr.diag||'';
+  // O app lê o prazo do primeiro retry-after da mensagem: sem um do Pathfinder, não pode ser o do /v1
+  if(main===pfErr&&main.code==='RATE_LIMITED'&&String(pfReason).indexOf('retry-after=')===-1)restDiag=restDiag.replace('retry-after=','v1-wait=');
+  var tail=(restDiag?'; '+restDiag:'')+'; '+buildSignals(hasHash,hashSrc);
   // O app corta a mensagem em 300 caracteres: encurta a causa do Pathfinder, nunca os sinais
   var room=Math.max(0,MAX_ERR_LEN-baseMsg.length-tail.length-6);
   return makeErr(main.code||'EXTRACTION_FAILED',baseMsg,'pf='+String(pfReason||'none').slice(0,room)+tail);

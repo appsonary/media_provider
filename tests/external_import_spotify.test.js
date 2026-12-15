@@ -1372,7 +1372,7 @@ test('Liked Songs pagination (REST): paginates /v1/me/tracks across multiple pag
   }
 });
 
-test('HTTP 429 Retry-After: gives up after 2 retries and emits RATE_LIMITED with safe diagnostic', async () => {
+test('HTTP 429 Retry-After: gives up after 2 retries and keeps the 429 only in the safe diagnostic', async () => {
   const secretTok = 'SECRET_SHOULD_NOT_APPEAR_IN_DIAG';
   const page = createSpotifyPage({
     session: { accessToken: secretTok, accessTokenExpirationTimestampMs: 0, isAnonymous: false },
@@ -1390,7 +1390,9 @@ test('HTTP 429 Retry-After: gives up after 2 retries and emits RATE_LIMITED with
   const listCalls = page.calls.filter((c) => c.url.includes('/v1/me/playlists'));
   assert.strictEqual(listCalls.length, 3, 'Should attempt initial call + 2 retries');
   const errMsg = page.find('import_error', 'req_429_fail');
-  assert.strictEqual(errMsg.code, 'RATE_LIMITED');
+  // A biblioteca nunca carregou: o prazo do /v1 não é apresentado como solução
+  assert.strictEqual(errMsg.code, 'EXTRACTION_FAILED');
+  assert.match(errMsg.message, /^O Spotify demorou a carregar/);
   assert.match(errMsg.message, /\[pf=lib-timeout; 429 \/v1\/me\/playlists retry-after=15s; ct=0 hash=0 /);
   assert.strictEqual(errMsg.message.split('[').length, 2, 'Single diagnostic block');
   assert.strictEqual(errMsg.message.includes(secretTok), false);

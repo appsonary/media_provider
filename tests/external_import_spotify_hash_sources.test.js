@@ -2,9 +2,8 @@
 // Leitura de faixas direto no Pathfinder: de onde vem o hash, ordem do fluxo e causa do erro final.
 const test = require('node:test');
 const assert = require('node:assert');
-const vm = require('vm');
 const { SPOTIFY_LIKED_SONGS_ID } = require('../src/use-cases/externalImport');
-const { createSpotifyPage, response, PATHFINDER_URL } = require('./helpers/spotifyPageHarness');
+const { createSpotifyPage, response, loadBundlerRuntime, PATHFINDER_URL } = require('./helpers/spotifyPageHarness');
 
 const V1 = 'https://api.spotify.com/v1';
 const BUNDLE_URL = 'https://open.spotifycdn.com/cdn/build/web-player/web-player.29ed0e28.js';
@@ -29,25 +28,7 @@ const defs = (playlist, liked) =>
   `c=new q.l("fetchPlaylistContents","query","${playlist}",null),` +
   `d=new q.l("fetchLibraryTracks","query","${liked}",null);`;
 
-// Runtime no formato do web player de dez/2026: módulos de entrada só no objeto interno `s`,
-// e o array global recebe apenas chunks [ids, módulos, função(require)].
-function loadRuntime(page, globalName = 'rspackChunk') {
-  vm.runInNewContext(
-    `(()=>{var a,o,n={},s={
-      10(){throw new Error('módulo executado')},
-      11(e,t,r){throw new Error('módulo executado');${defs(RUNTIME, RUNTIME_LIKED)}}
-    };
-    function u(e){return s[e](0,0,u)}
-    u.m=s;u.o=(e,t)=>Object.prototype.hasOwnProperty.call(e,t);u.O=e=>e;
-    a=(e,t)=>{var r,i,[a,o,c]=t,l=0;
-      if(a.some(e=>0!==n[e])){for(r in o)u.o(o,r)&&(u.m[r]=o[r]);if(c)var d=c(u)}
-      for(e&&e(t);l<a.length;l++)i=a[l],u.o(n,i)&&n[i]&&n[i][0](),n[i]=0;
-      return u.O(d)};
-    (o=self[${JSON.stringify(globalName)}]||=[]).forEach(a.bind(null,0));o.push=a.bind(null,o.push.bind(o));
-    })()`,
-    { self: page.window }
-  );
-}
+const loadRuntime = (page, globalName) => loadBundlerRuntime(page, defs(RUNTIME, RUNTIME_LIKED), globalName);
 
 const items = (from, count) =>
   Array.from({ length: count }, (_, i) => ({

@@ -162,13 +162,18 @@ test('cooldown: 429 com Retry-After 29 bloqueia /v1 em três pedidos e libera ap
   page.list('r3');
   await page.advance(blockedAt + 28_000 - page.elapsed());
   assert.strictEqual(page.v1().length, 1);
-  for (const id of ['r1', 'r2', 'r3']) {
+  // Nas listagens (r1, r3) a biblioteca não carregou: o prazo do /v1 fica só no diagnóstico
+  for (const [id, code, main] of [
+    ['r1', 'EXTRACTION_FAILED', /^O Spotify demorou a carregar[^\d]*\[pf=lib-timeout; 429 \/v1\/me\/tracks retry-after=29s/],
+    ['r2', 'RATE_LIMITED', /em \d+s/],
+    ['r3', 'EXTRACTION_FAILED', /^O Spotify demorou a carregar[^\d]*\[pf=lib-timeout; cooldown \/v1\/me\/tracks retry-after=\d+s/],
+  ]) {
     const err = page.find('import_error', id);
-    assert.strictEqual(err?.code, 'RATE_LIMITED', id);
-    assert.match(err.message, /em \d+s/);
+    assert.strictEqual(err?.code, code, id);
+    assert.match(err.message, main);
     assert.ok(err.message.length <= 300, `${err.message.length}`);
   }
-  const left = Number(page.find('import_error', 'r3').message.match(/em (\d+)s/)[1]);
+  const left = Number(page.find('import_error', 'r3').message.match(/retry-after=(\d+)s/)[1]);
   assert.ok(left > 0 && left < 29, 'informa o tempo restante, não o original');
 
   await page.advance(2000);

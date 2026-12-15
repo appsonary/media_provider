@@ -189,4 +189,24 @@ function createSpotifyPage({
   return page;
 }
 
-module.exports = { createSpotifyPage, response, domRow, PATHFINDER_URL };
+// Runtime no formato do web player de dez/2026: módulos de entrada só no objeto interno `s`,
+// e o array global recebe apenas chunks [ids, módulos, função(require)].
+function loadBundlerRuntime(page, moduleSource, globalName = 'rspackChunk') {
+  vm.runInNewContext(
+    `(()=>{var a,o,n={},s={
+      10(){throw new Error('módulo executado')},
+      11(e,t,r){throw new Error('módulo executado');${moduleSource}}
+    };
+    function u(e){return s[e](0,0,u)}
+    u.m=s;u.o=(e,t)=>Object.prototype.hasOwnProperty.call(e,t);u.O=e=>e;
+    a=(e,t)=>{var r,i,[a,o,c]=t,l=0;
+      if(a.some(e=>0!==n[e])){for(r in o)u.o(o,r)&&(u.m[r]=o[r]);if(c)var d=c(u)}
+      for(e&&e(t);l<a.length;l++)i=a[l],u.o(n,i)&&n[i]&&n[i][0](),n[i]=0;
+      return u.O(d)};
+    (o=self[${JSON.stringify(globalName)}]||=[]).forEach(a.bind(null,0));o.push=a.bind(null,o.push.bind(o));
+    })()`,
+    { self: page.window }
+  );
+}
+
+module.exports = { createSpotifyPage, response, domRow, loadBundlerRuntime, PATHFINDER_URL };
