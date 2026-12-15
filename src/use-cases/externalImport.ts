@@ -1068,14 +1068,34 @@ function normTrack(entry){
   return out;
 }
 
+// itemV2 traz a faixa completa; itemV3 é a entidade genérica, sem álbum nem duração
+var PF_WRAP_KEYS=['itemV2','itemV3','trackV2','track','item'];
+
+function presentWrapKeys(entry){
+  return PF_WRAP_KEYS.filter(function(k){
+    return Object.prototype.hasOwnProperty.call(entry,k)&&entry[k]&&typeof entry[k]==='object';
+  });
+}
+
+// __typename do wrapper e do data, com "ResponseWrapper" abreviado para RW: o diagnóstico é cortado pelo fim
+function describeWrapper(wrap){
+  function typeOf(o){
+    if(!o||typeof o!=='object')return 'none';
+    return String(o.__typename||'').replace(/[^A-Za-z0-9_$-]/g,'').replace(/ResponseWrapper$/,'RW').slice(0,40)||'untyped';
+  }
+  return typeOf(wrap)+'/'+typeOf(wrap.data);
+}
+
 function describeItemShape(sample){
   if(!sample||typeof sample!=='object')return 'keys=none';
+  var tried=presentWrapKeys(sample).map(function(k){return k+':'+describeWrapper(sample[k]);});
   var rawKeys=Object.keys(sample).slice(0,6);
   var keys=[];
   for(var i=0;i<rawKeys.length;i+=1){
     var cleanKey=String(rawKeys[i]).replace(/[^A-Za-z0-9_$-]/g,'').slice(0,32);
     if(cleanKey)keys.push(cleanKey);
   }
+  if(tried.length>0)return 'tried='+tried.join(',')+' keys='+keys.join(',');
   var typeName=typeof sample.__typename==='string'
     ?sample.__typename.replace(/[^A-Za-z0-9_$-]/g,'').slice(0,40)
     :'';
@@ -1093,21 +1113,21 @@ function describeItemShape(sample){
 
 function classifyPathfinderTrack(entry){
   if(!entry||typeof entry!=='object')return {status:'skipped'};
-  var wrap=null;
-  var hasNullWrapper=false;
-  var wrapKeys=['itemV3','itemV2','trackV2','track','item'];
-  for(var w=0;w<wrapKeys.length;w+=1){
-    var k=wrapKeys[w];
-    if(Object.prototype.hasOwnProperty.call(entry,k)){
-      if(entry[k]&&typeof entry[k]==='object'){wrap=entry[k];break;}
-      if(entry[k]===null)hasNullWrapper=true;
-    }
+  // itemV2 nulo: o player também descarta o item, mesmo com itemV3 presente
+  if(entry.itemV2===null)return {status:'skipped'};
+  var keys=presentWrapKeys(entry);
+  if(keys.length===0){
+    var hasNullWrapper=PF_WRAP_KEYS.some(function(k){return entry[k]===null;});
+    return hasNullWrapper?{status:'skipped'}:classifyPathfinderWrapper(entry,entry);
   }
-  if(!wrap){
-    if(hasNullWrapper)return {status:'skipped'};
-    wrap=entry;
+  for(var w=0;w<keys.length;w+=1){
+    var res=classifyPathfinderWrapper(entry,entry[keys[w]]);
+    if(res.status!=='unknown')return res;
   }
+  return {status:'unknown'};
+}
 
+function classifyPathfinderWrapper(entry,wrap){
   var raw=wrap;
   var isLocal=Boolean(entry.is_local);
   for(var depth=0;depth<4;depth+=1){
@@ -1118,8 +1138,8 @@ function classifyPathfinderTrack(entry){
     if(raw.data&&typeof raw.data==='object'){raw=raw.data;continue;}
     if(raw.trackV2&&typeof raw.trackV2==='object'){raw=raw.trackV2;continue;}
     if(raw.track&&typeof raw.track==='object'){raw=raw.track;continue;}
-    if(raw.itemV3&&typeof raw.itemV3==='object'){raw=raw.itemV3;continue;}
     if(raw.itemV2&&typeof raw.itemV2==='object'){raw=raw.itemV2;continue;}
+    if(raw.itemV3&&typeof raw.itemV3==='object'){raw=raw.itemV3;continue;}
     if(raw.item&&typeof raw.item==='object'){raw=raw.item;continue;}
     break;
   }
@@ -1129,13 +1149,18 @@ function classifyPathfinderTrack(entry){
   if(typeof raw.uri==='string'&&raw.uri.indexOf('spotify:episode:')===0)return {status:'skipped'};
   if(typeof raw.uri==='string'&&raw.uri.indexOf('spotify:local:')===0)isLocal=true;
 
+  // Entity (itemV3): nome e artistas ficam em identityTrait
+  var trait=typeof raw.uri==='string'&&raw.uri.indexOf('spotify:track:')===0&&
+    raw.identityTrait&&typeof raw.identityTrait==='object'?raw.identityTrait:null;
   var rawTitle=typeof raw.name==='string'?raw.name:(typeof raw.title==='string'?raw.title:'');
   var title=cleanText(rawTitle);
+  if(!title&&trait)title=cleanText(trait.name);
   if(!title){
     return isLocal?{status:'skipped'}:{status:'unknown'};
   }
 
-  var artistSrc=Array.isArray(raw.artists&&raw.artists.items)?raw.artists.items:Array.isArray(raw.artists)?raw.artists:[];
+  var artistSrc=Array.isArray(raw.artists&&raw.artists.items)?raw.artists.items:Array.isArray(raw.artists)?raw.artists:
+    trait&&trait.contributors&&Array.isArray(trait.contributors.items)?trait.contributors.items:[];
   var artists=[],seen=Object.create(null);
   for(var i=0;i<artistSrc.length;i+=1){
     var a=artistSrc[i];

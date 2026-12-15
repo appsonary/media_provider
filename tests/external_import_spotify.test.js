@@ -2182,13 +2182,26 @@ test('SPA metadata response with items: [] and totalCount > 0 (or limit: 0) is i
                     items: [
                       {
                         itemV3: {
+                          __typename: 'EntityResponseWrapper',
+                          data: {
+                            __typename: 'Entity',
+                            uri: 'spotify:track:reg1',
+                            identityTrait: {
+                              __typename: 'IdentityTrait',
+                              name: 'Gasolina',
+                              type: 'Song',
+                              contributors: { items: [{ name: 'Daddy Yankee', uri: 'spotify:artist:dy' }] },
+                            },
+                          },
+                        },
+                        itemV2: {
                           __typename: 'TrackResponseWrapper',
                           data: {
                             __typename: 'Track',
                             uri: 'spotify:track:reg1',
                             name: 'Gasolina',
                             trackDuration: { totalMilliseconds: 192600 },
-                            artists: { items: [{ profile: { name: 'Daddy Yankee' } }] },
+                            artists: { items: [{ uri: 'spotify:artist:dy', profile: { name: 'Daddy Yankee' } }] },
                             albumOfTrack: { name: 'Barrio Fino' },
                           },
                         },
