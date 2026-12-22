@@ -1714,9 +1714,11 @@ function buildPathfinderTrackVars(opName,templateVars,plId,isLiked,offset,limit)
   return vars;
 }
 
-async function fetchTracksViaPathfinder(reqId,plId,isLiked,trace){
+async function fetchTracksViaPathfinder(reqId,plId,isLiked,trace,resume){
   var cacheKey=isLiked?LIKED_ID:plId;
-  var tracks=[],total=undefined,offset=0,pages=0;
+  var startOffset=resume?resume.offset:0,baseLoaded=resume?resume.loaded:0;
+  var maxTracks=Math.max(0,MAX_TRACKS-baseLoaded);
+  var tracks=[],total=undefined,offset=startOffset,pages=0,emitted=0;
   var rawItemsSeen=0,skippedNonTrack=0,firstUnparsedSample=null;
   var limit=isLiked?LIKED_LIMIT:TR_LIMIT;
   var opInfo=null,usedOp='spa',skipSrc=Object.create(null),skipOps=Object.create(null);
@@ -1736,15 +1738,18 @@ async function fetchTracksViaPathfinder(reqId,plId,isLiked,trace){
     return Boolean(alt);
   }
 
-  function emitProg(){
+  // chunkStart/chunkNext: offsets dos itens brutos da página; as faixas novas desde o último aviso vão junto
+  function emitProg(chunkStart,chunkNext){
     if(isCancelled(reqId))return;
-    var p={type:'import_tracks_progress',requestId:reqId,loaded:tracks.length};
+    var p={type:'import_tracks_progress',requestId:reqId,loaded:baseLoaded+tracks.length};
     if(total!==undefined)p.total=total;
+    p.checkpoint={offset:chunkStart,nextOffset:chunkNext,tracks:tracks.slice(emitted)};
+    emitted=tracks.length;
     post(p);
   }
 
   function ingestPfItems(items){
-    for(var i=0;i<items.length&&tracks.length<MAX_TRACKS;i+=1){
+    for(var i=0;i<items.length&&tracks.length<maxTracks;i+=1){
       rawItemsSeen+=1;
       var parsed=classifyPathfinderTrack(items[i]);
       if(parsed.status==='track'){
@@ -1765,7 +1770,8 @@ async function fetchTracksViaPathfinder(reqId,plId,isLiked,trace){
         'pf-parse-empty op='+usedOp+' raw='+rawItemsSeen+' '+describeItemShape(firstUnparsedSample)
       );
     }
-    if(tracks.length===0&&total!==undefined&&total>0&&skippedNonTrack<total){
+    // Retomando, o trecho final pode não ter nenhuma faixa (só episódios, por exemplo)
+    if(startOffset===0&&tracks.length===0&&total!==undefined&&total>0&&skippedNonTrack<total){
       throw makeErr(
         'EXTRACTION_FAILED',
         'Nenhuma faixa pôde ser extraída da playlist no Spotify.',
@@ -1774,7 +1780,8 @@ async function fetchTracksViaPathfinder(reqId,plId,isLiked,trace){
     }
   }
 
-  var cached=getFreshCachedPlaylistPage(cacheKey);
+  // A página guardada é sempre a primeira: retomando, não serve
+  var cached=startOffset===0?getFreshCachedPlaylistPage(cacheKey):null;
   if(cached){
     delete cachedPlaylistPages[cacheKey];
     if(cached.op)usedOp=cached.op;
@@ -1782,7 +1789,7 @@ async function fetchTracksViaPathfinder(reqId,plId,isLiked,trace){
     if(cached.items.length>0||total===0){
       pages+=1;
       ingestPfItems(cached.items);
-      emitProg();
+      emitProg(0,cached.items.length);
       offset=cached.items.length;
       if((cached.items.length===0&&total===0)||(cached.items.length>0&&total!==undefined&&offset>=total)){
         validateExtractedTracks();
@@ -1800,7 +1807,7 @@ async function fetchTracksViaPathfinder(reqId,plId,isLiked,trace){
     throw makeErr('EXTRACTION_FAILED','Hash Pathfinder indisponível.','pathfinder missing-hash');
   }
 
-  while(tracks.length<MAX_TRACKS&&pages<120){
+  while(tracks.length<maxTracks&&pages<120){
     checkCancel(reqId);
     if(total!==undefined&&offset>=total&&(pages>0||total===0))break;
     if(pages>0)await sleepCancel(PAGE_DELAY_MS,reqId);
@@ -1829,6 +1836,8 @@ async function fetchTracksViaPathfinder(reqId,plId,isLiked,trace){
     if(typeof box.totalCount==='number'&&isFinite(box.totalCount)&&box.totalCount>=0){
       total=Math.floor(box.totalCount);
     }
+    // Retomando no fim da playlist (ela encolheu, por exemplo): não há mais nada para ler
+    if(startOffset>0&&box.items.length===0)break;
     if(pages===1&&box.items.length===0&&total!==undefined&&total>0){
       // Operação retornou página 1 vazia apesar de totalCount > 0 (ex.: query de metadados): tenta outra operação candidata
       if(switchOp()){pages=0;continue;}
@@ -1846,7 +1855,7 @@ async function fetchTracksViaPathfinder(reqId,plId,isLiked,trace){
       }
       validateExtractedTracks();
     }
-    emitProg();
+    emitProg(offset,offset+box.items.length);
     if(box.items.length===0)break;
     offset+=box.items.length;
     if(total!==undefined&&offset>=total)break;
@@ -1856,14 +1865,15 @@ async function fetchTracksViaPathfinder(reqId,plId,isLiked,trace){
   return tracks;
 }
 
-async function fetchFirstPlaylistPageRest(plId,reqId){
+async function fetchFirstPlaylistPageRest(plId,reqId,startOffset){
   var enc=encodeURIComponent(plId);
-  var r1=await apiGet(API+'/v1/playlists/'+enc+'/tracks?limit='+TR_LIMIT+'&offset=0&additional_types=track',reqId,'/v1/playlists/tracks',0);
+  var r1=await apiGet(API+'/v1/playlists/'+enc+'/tracks?limit='+TR_LIMIT+'&offset='+startOffset+'&additional_types=track',reqId,'/v1/playlists/tracks',0);
   if(r1.ok&&r1.data&&typeof r1.data==='object')return {page:r1.data,base:'/v1/playlists/'+enc+'/tracks',label:'/v1/playlists/tracks'};
   if(r1.status===403||r1.status===404){
-    var r2=await apiGet(API+'/v1/playlists/'+enc+'/items?limit='+TR_LIMIT+'&offset=0&additional_types=track',reqId,'/v1/playlists/items',0);
+    var r2=await apiGet(API+'/v1/playlists/'+enc+'/items?limit='+TR_LIMIT+'&offset='+startOffset+'&additional_types=track',reqId,'/v1/playlists/items',0);
     if(r2.ok&&r2.data&&typeof r2.data==='object')return {page:r2.data,base:'/v1/playlists/'+enc+'/items',label:'/v1/playlists/items'};
-    if(r2.status===403||r2.status===404){
+    // A playlist embutida traz só a primeira página: não serve para retomar
+    if(startOffset===0&&(r2.status===403||r2.status===404)){
       var r3=await apiGet(API+'/v1/playlists/'+enc+'?additional_types=track',reqId,'/v1/playlists',0);
       var emb=r3.ok&&r3.data&&(r3.data.tracks||r3.data.items);
       if(emb&&typeof emb==='object'&&Array.isArray(emb.items))return {page:emb,base:'/v1/playlists/'+enc+'/tracks',label:'/v1/playlists/tracks'};
@@ -1872,9 +1882,11 @@ async function fetchFirstPlaylistPageRest(plId,reqId){
   throw makeErr('EXTRACTION_FAILED','Não foi possível ler as faixas da playlist no Spotify.','HTTP '+r1.status+' /v1/playlists/tracks');
 }
 
-async function fetchTracksViaRest(reqId,cid,isLiked){
+async function fetchTracksViaRest(reqId,cid,isLiked,resume){
   var limit=isLiked?LIKED_LIMIT:TR_LIMIT;
-  var tracks=[],total=undefined,offset=0,next=null,base=isLiked?'/v1/me/tracks':'',label=isLiked?'/v1/me/tracks':'/v1/playlists/tracks';
+  var startOffset=resume?resume.offset:0,baseLoaded=resume?resume.loaded:0;
+  var maxTracks=Math.max(0,MAX_TRACKS-baseLoaded),emitted=0,lastChunk=null;
+  var tracks=[],total=undefined,offset=startOffset,next=null,base=isLiked?'/v1/me/tracks':'',label=isLiked?'/v1/me/tracks':'/v1/playlists/tracks';
   var seenUrls=new Set(),pages=0;
 
   function ingest(pd){
@@ -1882,19 +1894,28 @@ async function fetchTracksViaRest(reqId,cid,isLiked){
     if(typeof pd.offset==='number'&&isFinite(pd.offset)&&pd.offset>=0)offset=Math.floor(pd.offset);
     if(typeof pd.total==='number'&&isFinite(pd.total)&&pd.total>=0)total=Math.floor(pd.total);
     var items=Array.isArray(pd.items)?pd.items:[];
-    for(var i=0;i<items.length&&tracks.length<MAX_TRACKS;i+=1){
+    for(var i=0;i<items.length&&tracks.length<maxTracks;i+=1){
       var c=normTrack(items[i]);if(c)tracks.push(c);
     }
+    // A próxima página começa onde o "next" da API aponta; sem ele, logo depois destes itens
+    var nextOff=offset+items.length;
+    if(isSafeApiUrl(pd.next)){
+      var nm=String(pd.next).match(/[?&]offset=(\\d+)/);
+      if(nm&&Number(nm[1])>=offset)nextOff=Number(nm[1]);
+    }
+    lastChunk={offset:offset,nextOffset:nextOff};
     return {count:items.length,next:pd.next};
   }
   function progress(){
     if(isCancelled(reqId))return;
-    var p={type:'import_tracks_progress',requestId:reqId,loaded:tracks.length};
+    var p={type:'import_tracks_progress',requestId:reqId,loaded:baseLoaded+tracks.length};
     if(total!==undefined)p.total=total;
+    if(lastChunk)p.checkpoint={offset:lastChunk.offset,nextOffset:lastChunk.nextOffset,tracks:tracks.slice(emitted)};
+    emitted=tracks.length;
     post(p);
   }
   function nextOf(rawNext,cnt){
-    if(tracks.length>=MAX_TRACKS)return null;
+    if(tracks.length>=maxTracks)return null;
     if(isSafeApiUrl(rawNext)){offset+=cnt;return rawNext;}
     if(cnt>=limit&&total!==undefined&&offset+cnt<total){
       offset+=cnt;
@@ -1904,17 +1925,17 @@ async function fetchTracksViaRest(reqId,cid,isLiked){
   }
 
   if(isLiked){
-    next=API+'/v1/me/tracks?limit='+LIKED_LIMIT+'&offset=0';
+    next=API+'/v1/me/tracks?limit='+LIKED_LIMIT+'&offset='+startOffset;
   }else{
     pages+=1;
-    var first=await fetchFirstPlaylistPageRest(cid,reqId);
+    var first=await fetchFirstPlaylistPageRest(cid,reqId,startOffset);
     base=first.base;label=first.label;
     var st0=ingest(first.page);
     progress();
     next=nextOf(st0.next,st0.count);
   }
 
-  while(next&&tracks.length<MAX_TRACKS&&pages<120){
+  while(next&&tracks.length<maxTracks&&pages<120){
     checkCancel(reqId);
     if(seenUrls.has(next))break;
     seenUrls.add(next);
@@ -2236,7 +2257,7 @@ function attachPfDiag(restErr,pfReason,hasHash,hashSrc,pfErr){
   return makeErr(main.code||'EXTRACTION_FAILED',baseMsg,'pf='+String(pfReason||'none').slice(0,room)+tail);
 }
 
-async function fetchTracks(reqId,plId){
+async function fetchTracks(reqId,plId,resume){
   checkCancel(reqId);
   var cid=typeof plId==='string'?plId.trim():'';
   if(!cid)throw makeErr('EXTRACTION_FAILED','Identificador de playlist inválido.');
@@ -2244,13 +2265,17 @@ async function fetchTracks(reqId,plId){
   var cacheKey=isLiked?LIKED_ID:cid;
   var pfReason='',pfErr=null,navigated=false,trace={hsrc:''};
 
-  function postTracks(tracks){
+  // resumedFrom: as faixas começam nesse offset e o app junta com o que já tinha; sem ele, a lista é completa
+  function postTracks(tracks,resumedFrom){
     checkCancel(reqId);
-    post({type:'import_tracks_result',requestId:reqId,playlistId:cid,tracks:tracks});
+    var m={type:'import_tracks_result',requestId:reqId,playlistId:cid,tracks:tracks};
+    if(resumedFrom>0)m.resumedFrom=resumedFrom;
+    post(m);
   }
+  var resumeFrom=resume?resume.offset:0;
   async function tryPathfinder(){
     try{
-      postTracks(await fetchTracksViaPathfinder(reqId,cid,isLiked,trace));
+      postTracks(await fetchTracksViaPathfinder(reqId,cid,isLiked,trace,resume),resumeFrom);
       return true;
     }catch(err){
       if(err&&(err.__cancelled||err.code==='AUTH_EXPIRED'))throw err;
@@ -2293,13 +2318,21 @@ async function fetchTracks(reqId,plId){
   }
 
   try{
-    postTracks(await fetchTracksViaRest(reqId,cid,isLiked));
+    postTracks(await fetchTracksViaRest(reqId,cid,isLiked,resume),resumeFrom);
   }catch(restErr){
     if(restErr&&(restErr.__cancelled||restErr.code==='AUTH_EXPIRED'))throw restErr;
     if(!pfErr&&canTryPathfinder(cacheKey)&&await tryPathfinder())return;
     var info=resolvePathfinderTrackOp(isLiked);
     throw attachPfDiag(restErr,pfReason,Boolean(info),trace.hsrc||(info&&info.src),pfErr);
   }
+}
+
+// Ponto de retomada pedido pelo app; valores inválidos leem a playlist desde o início
+function parseResume(msg){
+  var ro=Math.floor(Number(msg.resumeOffset));
+  if(!isFinite(ro)||ro<=0||ro>1000000)return null;
+  var rl=Math.floor(Number(msg.resumeLoaded));
+  return {offset:ro,loaded:isFinite(rl)&&rl>0?Math.min(rl,MAX_TRACKS):0};
 }
 
 window.__SONARY_IMPORT_ON_HOST_MESSAGE__=function(msg){
@@ -2327,7 +2360,7 @@ window.__SONARY_IMPORT_ON_HOST_MESSAGE__=function(msg){
   }else if(msg.type==='fetch_playlist_tracks'){
     if(!reqId||isCancelled(reqId))return;
     reqDeadlines[reqId]=Date.now()+REQ_BUDGET_MS;
-    fetchTracks(reqId,msg.playlistId).catch(onErr('Falha ao ler faixas da playlist no Spotify.')).then(endRequest);
+    fetchTracks(reqId,msg.playlistId,parseResume(msg)).catch(onErr('Falha ao ler faixas da playlist no Spotify.')).then(endRequest);
   }
 };
 
