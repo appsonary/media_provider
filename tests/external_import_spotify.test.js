@@ -1264,9 +1264,22 @@ test('fetch_playlist_tracks (REST): filters podcasts, null items, and empty loca
 
     const progressMsgs = env.postedMessages.filter((m) => m.type === 'import_tracks_progress');
     assert.deepStrictEqual(progressMsgs, [
-      { type: 'import_tracks_progress', requestId: 'req_tr_1', loaded: 1, total: 7 },
-      { type: 'import_tracks_progress', requestId: 'req_tr_1', loaded: 3, total: 7 },
+      { type: 'import_tracks_progress', requestId: 'req_tr_1', loaded: 1, total: 7, checkpoint: progressMsgs[0].checkpoint },
+      { type: 'import_tracks_progress', requestId: 'req_tr_1', loaded: 3, total: 7, checkpoint: progressMsgs[1].checkpoint },
     ]);
+    // Ponto de retomada: offsets dos itens brutos (o próximo vem do "next" da API) e só as faixas novas
+    assert.deepStrictEqual(
+      progressMsgs.map((m) => [m.checkpoint.offset, m.checkpoint.nextOffset, m.checkpoint.tracks.map((x) => x.title)]),
+      [
+        [0, 100, ['Starboy']],
+        [100, 102, ['Bohemian & Rhapsody', 'Acoustic Demo']],
+      ]
+    );
+    assert.strictEqual(
+      env.postedMessages.find((m) => m.type === 'import_tracks_result').resumedFrom,
+      undefined,
+      'leitura desde o início devolve a lista completa'
+    );
 
     const resultMsg = env.postedMessages.find((m) => m.type === 'import_tracks_result');
     assert.ok(resultMsg);
@@ -1358,9 +1371,16 @@ test('Liked Songs pagination (REST): paginates /v1/me/tracks across multiple pag
 
     const progressMsgs = env.postedMessages.filter((m) => m.type === 'import_tracks_progress');
     assert.deepStrictEqual(progressMsgs, [
-      { type: 'import_tracks_progress', requestId: 'req_liked', loaded: 2, total: 3 },
-      { type: 'import_tracks_progress', requestId: 'req_liked', loaded: 3, total: 3 },
+      { type: 'import_tracks_progress', requestId: 'req_liked', loaded: 2, total: 3, checkpoint: progressMsgs[0].checkpoint },
+      { type: 'import_tracks_progress', requestId: 'req_liked', loaded: 3, total: 3, checkpoint: progressMsgs[1].checkpoint },
     ]);
+    assert.deepStrictEqual(
+      progressMsgs.map((m) => [m.checkpoint.offset, m.checkpoint.nextOffset, m.checkpoint.tracks.length]),
+      [
+        [0, 50, 2],
+        [50, 51, 1],
+      ]
+    );
 
     const resultMsg = env.postedMessages.find((m) => m.type === 'import_tracks_result');
     assert.ok(resultMsg);
