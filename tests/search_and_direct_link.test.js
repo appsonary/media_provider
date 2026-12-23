@@ -2451,6 +2451,293 @@ test('Direct Link Fallback: slow/failing primary metadata falls back to parallel
   }
 });
 
+test('Fast searchTracks: performs a single YTM songs request (capped at 15) with zero artist search, browse, oEmbed, or hop-2 pagination', async () => {
+  const originalFetch = global.fetch;
+  const { createDefaultMediaProvider } = require('../src/index');
+  const { YTM_SONGS_SEARCH_PARAMS } = require('../src/infra/innerTubeClient');
+
+  const makeYtmSongItem = (idx) => ({
+    musicResponsiveListItemRenderer: {
+      playlistItemData: { videoId: `songId_${String(idx).padStart(4, '0')}` },
+      flexColumns: [
+        {
+          musicResponsiveListItemFlexColumnRenderer: {
+            text: { runs: [{ text: `Fast Song ${idx}` }] },
+          },
+        },
+        {
+          musicResponsiveListItemFlexColumnRenderer: {
+            text: {
+              runs: [
+                {
+                  text: `Artist ${idx}`,
+                  navigationEndpoint: {
+                    browseEndpoint: {
+                      browseId: `UC_art_${idx}`,
+                      browseEndpointContextSupportedConfigs: {
+                        browseEndpointContextMusicConfig: { pageType: 'MUSIC_PAGE_TYPE_ARTIST' },
+                      },
+                    },
+                  },
+                },
+                { text: ' • ' },
+                { text: '3:15' },
+              ],
+            },
+          },
+        },
+      ],
+      thumbnail: {
+        musicThumbnailRenderer: {
+          thumbnail: {
+            thumbnails: [{ url: `https://lh3.googleusercontent.com/s${idx}=w120-h120-l90-rj` }],
+          },
+        },
+      },
+    },
+  });
+
+  const calls = [];
+  try {
+    global.fetch = async (url, init) => {
+      const urlStr = String(url);
+      const body = init?.body ? JSON.parse(init.body) : null;
+      calls.push({ url: urlStr, params: body?.params, continuation: body?.continuation });
+
+      if (urlStr.includes('music.youtube.com/youtubei/v1/search') && body?.params === YTM_SONGS_SEARCH_PARAMS) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            contents: {
+              tabbedSearchResultsRenderer: {
+                tabs: [
+                  {
+                    tabRenderer: {
+                      content: {
+                        sectionListRenderer: {
+                          contents: [
+                            {
+                              musicShelfRenderer: {
+                                continuations: [
+                                  { nextContinuationData: { continuation: 'SHOULD_NOT_PAGINATE_HOP2' } },
+                                ],
+                                contents: Array.from({ length: 20 }, (_, i) => makeYtmSongItem(i + 1)),
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          }),
+        };
+      }
+      throw new Error(`Unexpected extra fetch in fast searchTracks: ${urlStr}`);
+    };
+
+    const p = createDefaultMediaProvider();
+    const tracks = await p.searchTracks('Cafune Perspective');
+
+    assert.strictEqual(calls.length, 1, 'Must make exactly 1 HTTP request when YTM songs returns >= 3 tracks');
+    assert.strictEqual(calls[0].params, YTM_SONGS_SEARCH_PARAMS);
+    assert.strictEqual(calls[0].continuation, undefined);
+    assert.strictEqual(tracks.length, 15, 'Must cap fast searchTracks results at 15');
+    assert.strictEqual(tracks[0].id, 'songId_0001');
+    assert.strictEqual(tracks[0].title, 'Fast Song 1');
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('Fast searchTracks Fallback: falls back to YTM videos when songs < 3, and to InnerTube search when YTM returns empty', async () => {
+  const originalFetch = global.fetch;
+  const { createDefaultMediaProvider } = require('../src/index');
+  const {
+    YTM_SONGS_SEARCH_PARAMS,
+    YTM_VIDEOS_SEARCH_PARAMS,
+  } = require('../src/infra/innerTubeClient');
+
+  const makeYtmItem = (id, title, artist) => ({
+    musicResponsiveListItemRenderer: {
+      playlistItemData: { videoId: id },
+      flexColumns: [
+        { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: title }] } } },
+        {
+          musicResponsiveListItemFlexColumnRenderer: {
+            text: { runs: [{ text: artist }, { text: ' • ' }, { text: '3:20' }] },
+          },
+        },
+      ],
+    },
+  });
+
+  try {
+    // Case A: YTM songs returns 1 item (< 3) -> queries YTM videos once, no artist/browse/InnerTube calls
+    const callsA = [];
+    global.fetch = async (url, init) => {
+      const urlStr = String(url);
+      const body = init?.body ? JSON.parse(init.body) : null;
+      callsA.push({ url: urlStr, params: body?.params });
+
+      if (urlStr.includes('music.youtube.com/youtubei/v1/search')) {
+        const items =
+          body?.params === YTM_SONGS_SEARCH_PARAMS
+            ? [makeYtmItem('song_only_1', 'Rare Track', 'Indie Band')]
+            : [makeYtmItem('vid_extra_1', 'Rare Track (Acoustic)', 'Indie Band')];
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            contents: {
+              tabbedSearchResultsRenderer: {
+                tabs: [
+                  {
+                    tabRenderer: {
+                      content: {
+                        sectionListRenderer: {
+                          contents: [{ musicShelfRenderer: { contents: items } }],
+                        },
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          }),
+        };
+      }
+      throw new Error(`Unexpected fetch in Case A: ${urlStr}`);
+    };
+
+    const pA = createDefaultMediaProvider();
+    const resA = await pA.searchTracks('Indie Band Rare Track');
+    assert.strictEqual(callsA.length, 2);
+    assert.deepStrictEqual(
+      callsA.map((c) => c.params),
+      [YTM_SONGS_SEARCH_PARAMS, YTM_VIDEOS_SEARCH_PARAMS]
+    );
+    assert.deepStrictEqual(
+      resA.map((t) => t.id),
+      ['song_only_1', 'vid_extra_1']
+    );
+
+    // Case B: YTM songs & videos return empty -> falls back cleanly to InnerTube search (no Invidious)
+    const callsB = [];
+    global.fetch = async (url) => {
+      const urlStr = String(url);
+      callsB.push(urlStr);
+
+      if (urlStr.includes('music.youtube.com/youtubei/v1/search')) {
+        return { ok: true, status: 200, json: async () => ({ contents: {} }) };
+      }
+      if (urlStr.includes('www.youtube.com/youtubei/v1/visitor_id')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ responseContext: { visitorData: 'vis_test_123' } }),
+        };
+      }
+      if (urlStr.includes('www.youtube.com/youtubei/v1/search')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            contents: {
+              sectionListRenderer: {
+                contents: [
+                  {
+                    itemSectionRenderer: {
+                      contents: [
+                        {
+                          videoRenderer: {
+                            videoId: 'it_track_01',
+                            title: { runs: [{ text: 'Fallback InnerTube Track' }] },
+                            ownerText: { runs: [{ text: 'Fallback Artist' }] },
+                            lengthText: { simpleText: '3:45' },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          }),
+        };
+      }
+      throw new Error(`Unexpected fallback fetch in Case B: ${urlStr}`);
+    };
+
+    const pB = createDefaultMediaProvider();
+    const resB = await pB.searchTracks('Obscure Query');
+    assert.strictEqual(resB.length, 1);
+    assert.strictEqual(resB[0].id, 'it_track_01');
+    assert.ok(!callsB.some((u) => u.includes('invidious') || u.includes('nadeko')));
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('HTTP 429 Propagation: searchTracks and searchTracksPage propagate HTTP 429 immediately without cascading to InnerTube or Invidious', async () => {
+  const originalFetch = global.fetch;
+  const { createDefaultMediaProvider } = require('../src/index');
+
+  try {
+    // 1. searchTracks on HTTP 429 -> 1 request only, rejects with HTTP 429
+    const callsFast = [];
+    global.fetch = async (url) => {
+      const urlStr = String(url);
+      callsFast.push(urlStr);
+      if (urlStr.includes('music.youtube.com/youtubei/v1/search')) {
+        return { ok: false, status: 429 };
+      }
+      throw new Error(`Must NOT cascade to ${urlStr} on HTTP 429`);
+    };
+
+    const p1 = createDefaultMediaProvider();
+    await assert.rejects(
+      () => p1.searchTracks('Cafune Perspective'),
+      (err) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /HTTP 429/);
+        return true;
+      }
+    );
+    assert.strictEqual(callsFast.length, 1, 'searchTracks must stop immediately on HTTP 429');
+
+    // 2. searchTracksPage on HTTP 429 -> rejects with HTTP 429 without touching www.youtube.com or Invidious
+    const callsPage = [];
+    global.fetch = async (url) => {
+      const urlStr = String(url);
+      callsPage.push(urlStr);
+      if (urlStr.includes('music.youtube.com/youtubei/v1/search')) {
+        return { ok: false, status: 429 };
+      }
+      throw new Error(`Must NOT cascade to ${urlStr} on HTTP 429`);
+    };
+
+    const p2 = createDefaultMediaProvider();
+    await assert.rejects(
+      () => p2.searchTracksPage('Cafune Perspective'),
+      (err) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /HTTP 429/);
+        return true;
+      }
+    );
+    assert.ok(
+      callsPage.every((u) => u.includes('music.youtube.com/youtubei/v1/search')),
+      'searchTracksPage must NOT cascade to www.youtube.com/youtubei/v1/search or Invidious on HTTP 429'
+    );
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
 
 
 

@@ -43,11 +43,17 @@ import {
 } from './directLink';
 
 const DEFAULT_SEARCH_TARGET_COUNT = 30;
+const FAST_SEARCH_TRACKS_LIMIT = 15;
+const FAST_SEARCH_MIN_SONGS = 3;
 const MAX_SEARCH_PAGES_PER_BATCH = 4;
 const MAX_YTM_HOPS = 2;
 const YTM_CURSOR_PREFIX = '__ytm__:';
 const STRONG_DIVERGENCE_MIN_COUNT = 4;
 const STRONG_DIVERGENCE_MIN_RATIO = 0.5;
+
+function isHttp429Error(err: unknown): boolean {
+  return /\b429\b/.test(err instanceof Error ? err.message : String(err || ''));
+}
 
 interface YtmSearchCursor {
   songsToken: string | null;
@@ -187,9 +193,16 @@ export function createSearchCatalogUseCases({
     let hops = 0;
 
     if (!startCursor) {
+      let rateLimitErr: unknown = null;
       const [songsRaw, videosRaw] = await Promise.all([
-        innerTube.postYtmSearch(query, YTM_SONGS_SEARCH_PARAMS, 6000).catch(() => null),
-        innerTube.postYtmSearch(query, YTM_VIDEOS_SEARCH_PARAMS, 6000).catch(() => null),
+        innerTube.postYtmSearch(query, YTM_SONGS_SEARCH_PARAMS, 6000).catch((err) => {
+          if (isHttp429Error(err)) rateLimitErr = err;
+          return null;
+        }),
+        innerTube.postYtmSearch(query, YTM_VIDEOS_SEARCH_PARAMS, 6000).catch((err) => {
+          if (isHttp429Error(err)) rateLimitErr = err;
+          return null;
+        }),
       ]);
 
       const songsPage = songsRaw
@@ -198,6 +211,10 @@ export function createSearchCatalogUseCases({
       const videosPage = videosRaw
         ? parseYtmSearchTracksResponse(videosRaw, new Set(seenIds), { kind: 'video' })
         : { tracks: [], continuationToken: null };
+
+      if (rateLimitErr && songsPage.tracks.length === 0 && videosPage.tracks.length === 0) {
+        throw rateLimitErr;
+      }
 
       const merged = mergeSongFirstResults(query, songsPage.tracks, videosPage.tracks);
 
@@ -268,9 +285,17 @@ export function createSearchCatalogUseCases({
 
     while (collected.length < targetCount && hops < MAX_YTM_HOPS) {
       if (songsToken) {
+        let rateLimitErr: unknown = null;
         const nextRaw = await innerTube
           .postYtmSearch('', undefined, 6000, songsToken)
-          .catch(() => null);
+          .catch((err) => {
+            if (isHttp429Error(err)) rateLimitErr = err;
+            return null;
+          });
+        if (rateLimitErr) {
+          if (collected.length > 0) break;
+          throw rateLimitErr;
+        }
         if (!nextRaw) {
           songsToken = null;
           hops += 1;
@@ -281,9 +306,17 @@ export function createSearchCatalogUseCases({
         songsToken = nextPage.continuationToken;
         hops += 1;
       } else if (videosToken) {
+        let rateLimitErr: unknown = null;
         const nextRaw = await innerTube
           .postYtmSearch('', undefined, 6000, videosToken)
-          .catch(() => null);
+          .catch((err) => {
+            if (isHttp429Error(err)) rateLimitErr = err;
+            return null;
+          });
+        if (rateLimitErr) {
+          if (collected.length > 0) break;
+          throw rateLimitErr;
+        }
         if (!nextRaw) {
           videosToken = null;
           hops += 1;
@@ -399,6 +432,9 @@ export function createSearchCatalogUseCases({
           return { ...ytmRes, artists };
         }
       } catch (err) {
+        if (isHttp429Error(err)) {
+          throw err;
+        }
         console.warn(
           '[Search] Falha no motor YTM Song-First, acionando fallback InnerTube:',
           err instanceof Error ? err.message : err
@@ -435,6 +471,9 @@ export function createSearchCatalogUseCases({
           return { ...innerTubeRes, artists };
         }
       } catch (err) {
+        if (isHttp429Error(err)) {
+          throw err;
+        }
         console.warn(
           '[Search] Falha no motor primário InnerTube, acionando fallback de instâncias:',
           err instanceof Error ? err.message : err
@@ -472,10 +511,88 @@ export function createSearchCatalogUseCases({
   }
 
   async function searchTracks(query: string): Promise<TrackSummary[]> {
-    const page = await searchTracksPage(query, {
-      targetCount: DEFAULT_SEARCH_TARGET_COUNT,
-    });
-    return page.tracks;
+    const trimmed = query.trim();
+    if (!trimmed) return [];
+
+    const mockedSearch = hooks?.getSearchTracks?.();
+    if (mockedSearch) {
+      return mockedSearch(trimmed);
+    }
+
+    const directVideoId = extractDirectMediaId(trimmed);
+    if (directVideoId) {
+      const page = await resolveDirectLink(directVideoId);
+      return page.tracks;
+    }
+
+    const seenIds = new Set<string>();
+    let songs: TrackSummary[] = [];
+
+    try {
+      const songsRaw = await innerTube.postYtmSearch(trimmed, YTM_SONGS_SEARCH_PARAMS, 6000);
+      if (songsRaw) {
+        songs = parseYtmSearchTracksResponse(songsRaw, new Set(seenIds), { kind: 'song' }).tracks;
+      }
+    } catch (err) {
+      if (isHttp429Error(err)) {
+        throw err;
+      }
+      console.warn(
+        '[Search] Falha na busca rápida YTM songs:',
+        err instanceof Error ? err.message : err
+      );
+    }
+
+    if (songs.length >= FAST_SEARCH_MIN_SONGS) {
+      return songs.slice(0, FAST_SEARCH_TRACKS_LIMIT);
+    }
+
+    let videos: TrackSummary[] = [];
+    try {
+      const videosRaw = await innerTube.postYtmSearch(trimmed, YTM_VIDEOS_SEARCH_PARAMS, 6000);
+      if (videosRaw) {
+        videos = parseYtmSearchTracksResponse(videosRaw, new Set(seenIds), { kind: 'video' }).tracks;
+      }
+    } catch (err) {
+      if (isHttp429Error(err)) {
+        if (songs.length > 0) {
+          return songs.slice(0, FAST_SEARCH_TRACKS_LIMIT);
+        }
+        throw err;
+      }
+    }
+
+    if (songs.length > 0 || videos.length > 0) {
+      return mergeSongFirstResults(trimmed, songs, videos).slice(0, FAST_SEARCH_TRACKS_LIMIT);
+    }
+
+    try {
+      const innerTubeRes = await searchInnerTubeBatch(
+        trimmed,
+        FAST_SEARCH_TRACKS_LIMIT,
+        null,
+        seenIds
+      );
+      if (innerTubeRes.tracks.length > 0) {
+        return innerTubeRes.tracks.slice(0, FAST_SEARCH_TRACKS_LIMIT);
+      }
+    } catch (err) {
+      if (isHttp429Error(err)) {
+        throw err;
+      }
+      console.warn(
+        '[Search] Falha no fallback InnerTube em searchTracks, acionando instâncias:',
+        err instanceof Error ? err.message : err
+      );
+    }
+
+    const fallbackRes = await fallback.fetchSearchBatch(
+      trimmed,
+      FAST_SEARCH_TRACKS_LIMIT,
+      seenIds,
+      null
+    );
+    return fallbackRes.tracks.slice(0, FAST_SEARCH_TRACKS_LIMIT);
   }
 
   return {

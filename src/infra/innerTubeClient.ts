@@ -295,6 +295,9 @@ export function createInnerTubeClient({
         timeoutMs
       );
 
+      if (response.status === 429) {
+        throw new Error('YouTube Music search HTTP 429');
+      }
       if (!response.ok) return null;
       return response.json();
     },
