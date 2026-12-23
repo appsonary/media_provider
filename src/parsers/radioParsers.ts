@@ -4,6 +4,7 @@
 
 import { TrackArtistCredit, TrackSummary } from '../contract/mediaProvider';
 import {
+  formatDurationSeconds,
   isValidMusicTrack,
   parseDurationToSeconds,
 } from '../contract/trackMetadata';
@@ -14,6 +15,7 @@ export interface ParsedPlaylistPanel {
   continuationToken?: string;
   seedTitle?: string;
   seedArtist?: string;
+  seedTrack?: TrackSummary;
 }
 
 export function parsePlaylistPanelItems(
@@ -24,6 +26,7 @@ export function parsePlaylistPanelItems(
   let continuationToken: string | undefined;
   let seedTitle: string | undefined;
   let seedArtist: string | undefined;
+  let seedTrack: TrackSummary | undefined;
 
   if (!Array.isArray(contents)) {
     return { tracks };
@@ -40,18 +43,42 @@ export function parsePlaylistPanelItems(
     const renderer = item?.playlistPanelVideoRenderer;
     if (!renderer || !renderer.videoId) continue;
 
-    const title =
+    const rawTitle =
       renderer.title?.runs?.[0]?.text ||
       renderer.title?.simpleText ||
-      'Música';
-    const artist =
+      '';
+    const rawArtist =
       renderer.shortBylineText?.runs?.[0]?.text ||
       renderer.longBylineText?.runs?.[0]?.text ||
-      'Artista';
+      '';
+    const title = rawTitle || 'Música';
+    const artist = rawArtist || 'Artista';
 
     if (renderer.videoId === excludeId) {
       seedTitle = title;
       seedArtist = artist;
+      if (rawTitle.trim()) {
+        const rawSeedLen =
+          renderer.lengthText?.runs?.[0]?.text ||
+          renderer.lengthText?.simpleText ||
+          '';
+        const seedDuration = rawSeedLen ? parseDurationToSeconds(rawSeedLen) : 0;
+        const seedThumbs = renderer.thumbnail?.thumbnails;
+        const rawSeedThumb =
+          Array.isArray(seedThumbs) && seedThumbs.length > 0
+            ? seedThumbs[seedThumbs.length - 1]?.url || ''
+            : '';
+        seedTrack = {
+          id: renderer.videoId,
+          title: rawTitle.trim(),
+          artist: rawArtist.trim() || 'Artista Desconhecido',
+          duration: seedDuration,
+          formattedDuration: formatDurationSeconds(seedDuration),
+          thumbnailUrl:
+            upgradeYtmTrackThumbUrl(rawSeedThumb) ||
+            `https://i.ytimg.com/vi/${renderer.videoId}/hqdefault.jpg`,
+        };
+      }
       continue;
     }
 
@@ -110,5 +137,5 @@ export function parsePlaylistPanelItems(
     }
   }
 
-  return { tracks, continuationToken, seedTitle, seedArtist };
+  return { tracks, continuationToken, seedTitle, seedArtist, seedTrack };
 }

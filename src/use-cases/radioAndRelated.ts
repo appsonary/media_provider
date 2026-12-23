@@ -30,11 +30,13 @@ export function createRadioAndRelatedUseCases({
   async function getRelatedTracks(
     videoId: string,
     trackTitle?: string,
-    trackArtist?: string
+    trackArtist?: string,
+    timeoutMs?: number
   ): Promise<TrackSummary[]> {
     const cleanId = extractVideoId(videoId.trim()) || videoId.trim();
     if (!cleanId) return [];
 
+    const hasBudget = typeof timeoutMs === 'number';
     let discoveredTitle = trackTitle;
     let discoveredArtist = trackArtist;
 
@@ -49,26 +51,37 @@ export function createRadioAndRelatedUseCases({
     let rdamvmTracks: TrackSummary[] = [];
 
     try {
-      const data = await innerTube.postYtmNext(cleanId);
-      if (data) {
-        const tabs =
-          data?.contents?.singleColumnMusicWatchNextResultsRenderer?.tabbedRenderer
-            ?.watchNextTabbedResultsRenderer?.tabs;
-        const currentTab =
-          tabs?.[0]?.tabRenderer?.content?.musicQueueRenderer?.content
-            ?.playlistPanelRenderer?.contents;
+      if (!hasBudget || timeoutMs! > 150) {
+        const data = await innerTube.postYtmNext(
+          cleanId,
+          undefined,
+          hasBudget ? Math.min(8000, timeoutMs!) : undefined
+        );
+        if (data) {
+          const tabs =
+            data?.contents?.singleColumnMusicWatchNextResultsRenderer?.tabbedRenderer
+              ?.watchNextTabbedResultsRenderer?.tabs;
+          const currentTab =
+            tabs?.[0]?.tabRenderer?.content?.musicQueueRenderer?.content
+              ?.playlistPanelRenderer?.contents;
 
-        const parsed = parsePlaylistPanelItems(currentTab, cleanId);
-        if (parsed.seedTitle && !discoveredTitle) {
-          discoveredTitle = parsed.seedTitle;
+          const parsed = parsePlaylistPanelItems(currentTab, cleanId);
+          if (parsed.seedTitle && !discoveredTitle) {
+            discoveredTitle = parsed.seedTitle;
+          }
+          if (parsed.seedArtist && !discoveredArtist) {
+            discoveredArtist = parsed.seedArtist;
+          }
+          rdamvmTracks = parsed.tracks;
         }
-        if (parsed.seedArtist && !discoveredArtist) {
-          discoveredArtist = parsed.seedArtist;
-        }
-        rdamvmTracks = parsed.tracks;
       }
     } catch (err) {
       console.warn('[InnerTube] Falha ao obter faixas relacionadas via next:', err);
+    }
+
+    // Em modo com orçamento estrito (ex.: link direto), evita disparar buscas paginadas pesadas em cascata
+    if (hasBudget) {
+      return rdamvmTracks;
     }
 
     const hasExplicitMetadata = Boolean(

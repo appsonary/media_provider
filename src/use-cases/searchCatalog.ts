@@ -140,14 +140,15 @@ export function createSearchArtistsUseCase(
 ) {
   return async function searchArtists(
     query: string,
-    limit: number = DEFAULT_ARTIST_SEARCH_LIMIT
+    limit: number = DEFAULT_ARTIST_SEARCH_LIMIT,
+    timeoutMs?: number
   ): Promise<ArtistSearchResult[]> {
     const trimmed = query.trim();
     const safeLimit = Math.max(1, limit);
     if (!trimmed) return [];
 
     try {
-      const data = await innerTube.postYtmSearch(trimmed);
+      const data = await innerTube.postYtmSearch(trimmed, undefined, timeoutMs);
       if (!data) return [];
       return parseYouTubeMusicArtistsResponse(data, safeLimit);
     } catch {

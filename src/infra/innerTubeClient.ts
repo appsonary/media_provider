@@ -31,9 +31,9 @@ export const YTM_VIDEOS_SEARCH_PARAMS = 'EgWKAQIQAWoKEAkQChADEAUQBA%3D%3D';
 const VISITOR_CACHE_KEY = 'default';
 
 export interface InnerTubeClient {
-  getVisitorData(): Promise<string>;
+  getVisitorData(timeoutMs?: number): Promise<string>;
   clearVisitorCache(): void;
-  postPlayer(videoId: string): Promise<any>;
+  postPlayer(videoId: string, timeoutMs?: number): Promise<any>;
   postSearch(query: string, continuationToken?: string | null): Promise<any>;
   postYtmSearch(
     query: string,
@@ -41,7 +41,11 @@ export interface InnerTubeClient {
     timeoutMs?: number,
     continuationToken?: string | null
   ): Promise<any | null>;
-  postYtmNext(videoId: string, continuationToken?: string): Promise<any | null>;
+  postYtmNext(
+    videoId: string,
+    continuationToken?: string,
+    timeoutMs?: number
+  ): Promise<any | null>;
   postYtmBrowse(browseId: string, params?: string, timeoutMs?: number): Promise<any | null>;
   fetchOEmbed?(
     videoId: string,
@@ -60,12 +64,42 @@ export function createInnerTubeClient({
 }: InnerTubeClientDeps): InnerTubeClient {
   let inFlightVisitorPromise: Promise<string> | null = null;
 
-  async function getVisitorData(): Promise<string> {
+  async function getVisitorData(timeoutMs: number = 7000): Promise<string> {
     const cached = visitorCache.get(VISITOR_CACHE_KEY);
     if (cached) return cached;
 
     if (inFlightVisitorPromise) {
-      return inFlightVisitorPromise;
+      if (timeoutMs >= 7000) {
+        return inFlightVisitorPromise;
+      }
+      return new Promise<string>((resolve, reject) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            const err = new Error(`InnerTube visitor_id timeout (${timeoutMs}ms)`);
+            err.name = 'AbortError';
+            reject(err);
+          }
+        }, Math.max(1, timeoutMs));
+        (timer as { unref?: () => void }).unref?.();
+        inFlightVisitorPromise!.then(
+          (val) => {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve(val);
+            }
+          },
+          (err) => {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              reject(err);
+            }
+          }
+        );
+      });
     }
 
     let requestPromise: Promise<string> | null = null;
@@ -95,7 +129,7 @@ export function createInnerTubeClient({
             },
           }),
         },
-        7000
+        timeoutMs
       );
 
       if (!response.ok) {
@@ -135,8 +169,19 @@ export function createInnerTubeClient({
       inFlightVisitorPromise = null;
     },
 
-    async postPlayer(videoId: string): Promise<any> {
-      const visitorData = await getVisitorData();
+    async postPlayer(videoId: string, timeoutMs?: number): Promise<any> {
+      const deadline = typeof timeoutMs === 'number' ? Date.now() + timeoutMs : null;
+      const visitorTimeout =
+        deadline !== null
+          ? Math.max(500, Math.min(2000, Math.floor(timeoutMs! * 0.45)))
+          : 7000;
+      const visitorData = await getVisitorData(visitorTimeout);
+      const playerTimeout = deadline !== null ? deadline - Date.now() : 8000;
+      if (playerTimeout <= 100) {
+        const err = new Error('InnerTube player timeout');
+        err.name = 'AbortError';
+        throw err;
+      }
       const response = await http.fetch(
         'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
         {
@@ -168,7 +213,7 @@ export function createInnerTubeClient({
             racyCheckOk: true,
           }),
         },
-        8000
+        playerTimeout
       );
 
       if (!response.ok) {
@@ -253,7 +298,11 @@ export function createInnerTubeClient({
       return response.json();
     },
 
-    async postYtmNext(videoId: string, continuationToken?: string): Promise<any | null> {
+    async postYtmNext(
+      videoId: string,
+      continuationToken?: string,
+      timeoutMs: number = 8000
+    ): Promise<any | null> {
       const payload: Record<string, unknown> = {
         context: YTM_WEB_REMIX_CONTEXT,
         videoId,
@@ -275,7 +324,7 @@ export function createInnerTubeClient({
           },
           body: JSON.stringify(payload),
         },
-        8000
+        timeoutMs
       );
 
       if (!response.ok) return null;

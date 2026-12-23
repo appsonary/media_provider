@@ -93,15 +93,23 @@ export function createDefaultMediaProvider(hooks?: MediaProviderHooks): MediaPro
   // Encadeamento explícito para respeitar hooks de monkey-patch em testes de integração
   const resolveSearchTracks = (query: string) =>
     (hooks?.getSearchTracks?.() || searchCatalog.searchTracks)(query);
-  const resolveSearchArtists = (query: string, limit?: number) =>
-    (hooks?.getSearchArtists?.() || searchArtists)(query, limit);
+  const resolveSearchArtists = (query: string, limit?: number, timeoutMs?: number) => {
+    const mocked = hooks?.getSearchArtists?.();
+    return mocked ? mocked(query, limit) : searchArtists(query, limit, timeoutMs);
+  };
   const resolveAudioStream = (mediaId: string) =>
     (hooks?.getAudioStream?.() || streamUseCase.execute)(mediaId);
   const resolveRelatedTracks = (
     mediaId: string,
     trackTitle?: string,
-    trackArtist?: string
-  ) => (hooks?.getRelatedTracks?.() || radioAndRelated.getRelatedTracks)(mediaId, trackTitle, trackArtist);
+    trackArtist?: string,
+    timeoutMs?: number
+  ) => {
+    const mocked = hooks?.getRelatedTracks?.();
+    return mocked
+      ? mocked(mediaId, trackTitle, trackArtist)
+      : radioAndRelated.getRelatedTracks(mediaId, trackTitle, trackArtist, timeoutMs);
+  };
 
   const radioAndRelated = createRadioAndRelatedUseCases({
     innerTube,
@@ -111,7 +119,14 @@ export function createDefaultMediaProvider(hooks?: MediaProviderHooks): MediaPro
 
   const resolveDirectLink = createResolveDirectLinkUseCase({
     getAudioStream: resolveAudioStream,
+    hasMockedAudioStream: () => Boolean(hooks?.getAudioStream?.()),
+    getCachedStream: (id) => streamUseCase.getCached(id),
+    cacheStream: (id, stream) => streamCache.set(id, stream),
+    postPlayer: innerTube.postPlayer,
+    fetchOEmbed: innerTube.fetchOEmbed,
+    postYtmNext: innerTube.postYtmNext,
     getRelatedTracks: resolveRelatedTracks,
+    hasMockedRelatedTracks: () => Boolean(hooks?.getRelatedTracks?.()),
     searchArtists: resolveSearchArtists,
     postYtmBrowse: innerTube.postYtmBrowse,
     postYtmSearch: innerTube.postYtmSearch,

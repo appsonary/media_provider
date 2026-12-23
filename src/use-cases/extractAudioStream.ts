@@ -25,86 +25,92 @@ export interface AudioStreamStrategy {
   extract(cleanId: string): Promise<AudioStreamResult>;
 }
 
+export function parseInnerTubeAudioStream(
+  cleanId: string,
+  pData: {
+    playabilityStatus?: { status?: string; reason?: string };
+    videoDetails?: {
+      title?: string;
+      author?: string;
+      lengthSeconds?: string;
+      shortDescription?: string;
+    };
+    streamingData?: {
+      adaptiveFormats?: Array<{
+        itag?: number;
+        url?: string;
+        mimeType?: string;
+        bitrate?: number;
+        contentLength?: string;
+      }>;
+    };
+  }
+): AudioStreamResult {
+  if (pData.playabilityStatus?.status !== 'OK') {
+    throw new Error(
+      `Status do player InnerTube: ${pData.playabilityStatus?.status || 'ERRO'} (${pData.playabilityStatus?.reason || 'sem razão'})`
+    );
+  }
+
+  const audioFormats =
+    pData.streamingData?.adaptiveFormats?.filter(
+      (f) => f.mimeType && f.mimeType.includes('audio') && Boolean(f.url)
+    ) || [];
+
+  if (audioFormats.length === 0) {
+    throw new Error('Nenhum formato de áudio direto disponível no InnerTube');
+  }
+
+  const selected =
+    audioFormats.find((f) => f.itag === 140) ||
+    audioFormats.find((f) => f.mimeType?.includes('audio/mp4')) ||
+    audioFormats[0];
+
+  if (!selected || !selected.url) {
+    throw new Error('URL de áudio não encontrada nos formatos InnerTube');
+  }
+
+  const durationSec = parseInt(pData.videoDetails?.lengthSeconds || '0', 10);
+  const parsedContentLength = selected.contentLength
+    ? Number(selected.contentLength)
+    : NaN;
+  const contentLength =
+    Number.isFinite(parsedContentLength) && parsedContentLength > 0
+      ? parsedContentLength
+      : undefined;
+
+  return {
+    videoId: cleanId,
+    title: pData.videoDetails?.title || 'Faixa Desconhecida',
+    artist: resolveStreamArtist(
+      pData.videoDetails?.author,
+      pData.videoDetails?.title,
+      pData.videoDetails?.shortDescription
+    ),
+    rawAuthor: pData.videoDetails?.author,
+    isOfficialArtTrack: isOfficialArtTrackDescription(
+      pData.videoDetails?.shortDescription
+    ),
+    duration: durationSec,
+    thumbnailUrl: `https://i.ytimg.com/vi/${cleanId}/hqdefault.jpg`,
+    streamUrl: selected.url,
+    mimeType: (selected.mimeType || 'audio/mp4').split(';')[0],
+    format: 'm4a',
+    bitrate: selected.bitrate || 131072,
+    ...(contentLength !== undefined ? { contentLength } : {}),
+    userAgent: INNERTUBE_USER_AGENT,
+    headers: { ...INNERTUBE_STREAM_HEADERS },
+  };
+}
+
 export function createInnerTubeAudioStrategy(
   innerTube: Pick<InnerTubeClient, 'postPlayer'>
 ): AudioStreamStrategy {
   return {
     name: 'innertube-visionos',
     async extract(cleanId: string): Promise<AudioStreamResult> {
-      const pData = (await innerTube.postPlayer(cleanId)) as {
-        playabilityStatus?: { status?: string; reason?: string };
-        videoDetails?: {
-          title?: string;
-          author?: string;
-          lengthSeconds?: string;
-          shortDescription?: string;
-        };
-        streamingData?: {
-          adaptiveFormats?: Array<{
-            itag?: number;
-            url?: string;
-            mimeType?: string;
-            bitrate?: number;
-            contentLength?: string;
-          }>;
-        };
-      };
-
-      if (pData.playabilityStatus?.status !== 'OK') {
-        throw new Error(
-          `Status do player InnerTube: ${pData.playabilityStatus?.status || 'ERRO'} (${pData.playabilityStatus?.reason || 'sem razão'})`
-        );
-      }
-
-      const audioFormats =
-        pData.streamingData?.adaptiveFormats?.filter(
-          (f) => f.mimeType && f.mimeType.includes('audio') && Boolean(f.url)
-        ) || [];
-
-      if (audioFormats.length === 0) {
-        throw new Error('Nenhum formato de áudio direto disponível no InnerTube');
-      }
-
-      const selected =
-        audioFormats.find((f) => f.itag === 140) ||
-        audioFormats.find((f) => f.mimeType?.includes('audio/mp4')) ||
-        audioFormats[0];
-
-      if (!selected || !selected.url) {
-        throw new Error('URL de áudio não encontrada nos formatos InnerTube');
-      }
-
-      const durationSec = parseInt(pData.videoDetails?.lengthSeconds || '0', 10);
-      const parsedContentLength = selected.contentLength
-        ? Number(selected.contentLength)
-        : NaN;
-      const contentLength =
-        Number.isFinite(parsedContentLength) && parsedContentLength > 0
-          ? parsedContentLength
-          : undefined;
-
-      return {
-        videoId: cleanId,
-        title: pData.videoDetails?.title || 'Faixa Desconhecida',
-        artist: resolveStreamArtist(
-          pData.videoDetails?.author,
-          pData.videoDetails?.title,
-          pData.videoDetails?.shortDescription
-        ),
-        rawAuthor: pData.videoDetails?.author,
-        isOfficialArtTrack: isOfficialArtTrackDescription(
-          pData.videoDetails?.shortDescription
-        ),
-        duration: durationSec,
-        thumbnailUrl: `https://i.ytimg.com/vi/${cleanId}/hqdefault.jpg`,
-        streamUrl: selected.url,
-        mimeType: (selected.mimeType || 'audio/mp4').split(';')[0],
-        format: 'm4a',
-        bitrate: selected.bitrate || 131072,
-        ...(contentLength !== undefined ? { contentLength } : {}),
-        userAgent: INNERTUBE_USER_AGENT,
-        headers: { ...INNERTUBE_STREAM_HEADERS },
-      };
+      const pData = await innerTube.postPlayer(cleanId);
+      return parseInnerTubeAudioStream(cleanId, pData);
     },
   };
 }

@@ -12,12 +12,18 @@ import {
   extractTrackMetadata,
   formatDurationSeconds,
 } from '../contract/trackMetadata';
-import { isProviderGenericArtistName } from '../parsers/providerMetadata';
+import {
+  isProviderGenericArtistName,
+  pickPreferredTrackArtist,
+  resolveStreamArtist,
+} from '../parsers/providerMetadata';
 import {
   InnerTubeClient,
   YTM_SONGS_SEARCH_PARAMS,
 } from '../infra/innerTubeClient';
 import { parseArtistBrowsePayload } from '../parsers/browseParsers';
+import { parsePlaylistPanelItems } from '../parsers/radioParsers';
+import { parseInnerTubeAudioStream } from './extractAudioStream';
 import {
   artistCandidateMatchesQuery,
   artistMatchesInferred,
@@ -123,14 +129,15 @@ function pickBestArtistMatch(
 
 export async function expandSingleArtistWithSimilar(
   artists: ArtistSearchResult[],
-  postYtmBrowse: InnerTubeClient['postYtmBrowse']
+  postYtmBrowse: InnerTubeClient['postYtmBrowse'],
+  timeoutMs: number = 5000
 ): Promise<ArtistSearchResult[]> {
   if (artists.length !== 1 || !artists[0]?.id?.startsWith('UC')) {
     return artists;
   }
 
   try {
-    const bData = await postYtmBrowse(artists[0].id, undefined, 5000);
+    const bData = await postYtmBrowse(artists[0].id, undefined, timeoutMs);
     if (!bData) return artists;
     const parsed = parseArtistBrowsePayload(bData, artists[0].name);
     if (parsed.relatedArtists.length === 0) return artists;
@@ -163,12 +170,101 @@ const OFFICIAL_VIDEO_TAG_STRIP_REGEX =
   /\s*(?:\((?:official\s*(?:music\s*)?(?:video|audio|lyric\s*video|visualizer)|lyric\s*video|visualizer|audio|hd|4k|hq|clipe\s*oficial|v[íi]deo\s*oficial|[áa]udio\s*oficial)\)|\[(?:official\s*(?:music\s*)?(?:video|audio|lyric\s*video|visualizer)|lyric\s*video|visualizer|audio|hd|4k|hq|clipe\s*oficial|v[íi]deo\s*oficial|[áa]udio\s*oficial)\])/gi;
 
 const MAX_ATV_DURATION_DIFF_SEC = 15;
+const DIRECT_LINK_UNAVAILABLE_MESSAGE =
+  'Não foi possível carregar esta música a partir do link informado. Verifique se ele está correto e disponível.';
+
+// Orçamento rígido abaixo do RPC_TIMEOUT_MS (15s) do host para garantir degradação graciosa
+export const DEFAULT_DIRECT_LINK_BUDGET_MS = 10_000;
+const PRIMARY_PLAYER_TIMEOUT_MS = 3_500;
+const FALLBACK_METADATA_TIMEOUT_MS = 3_000;
+const ATV_SEARCH_TIMEOUT_MS = 1_800;
+const ENRICHMENT_TIMEOUT_MS = 3_500;
+const RELATED_ARTISTS_TIMEOUT_MS = 2_000;
+const BROWSE_SIMILAR_TIMEOUT_MS = 2_000;
+const MIN_STAGE_BUDGET_MS = 350;
+
+function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  fallbackValue: T
+): Promise<T> {
+  if (timeoutMs <= 0) {
+    promise.catch(() => undefined);
+    return Promise.resolve(fallbackValue);
+  }
+  return new Promise<T>((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(fallbackValue);
+      }
+    }, timeoutMs);
+    (timer as { unref?: () => void }).unref?.();
+
+    promise.then(
+      (value) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(value);
+        }
+      },
+      () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(fallbackValue);
+        }
+      }
+    );
+  });
+}
+
+function withTimeoutReject<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  errorMessage: string
+): Promise<T> {
+  if (timeoutMs <= 0) {
+    promise.catch(() => undefined);
+    return Promise.reject(new Error(errorMessage));
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        reject(new Error(errorMessage));
+      }
+    }, timeoutMs);
+    (timer as { unref?: () => void }).unref?.();
+
+    promise.then(
+      (value) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(value);
+        }
+      },
+      (err) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+      }
+    );
+  });
+}
 
 async function tryResolveAtvCounterpart(
   primaryTrack: TrackSummary,
-  postYtmSearch?: InnerTubeClient['postYtmSearch']
+  postYtmSearch?: InnerTubeClient['postYtmSearch'],
+  timeoutMs: number = ATV_SEARCH_TIMEOUT_MS
 ): Promise<TrackSummary> {
-  if (!postYtmSearch) return primaryTrack;
+  if (!postYtmSearch || timeoutMs < MIN_STAGE_BUDGET_MS) return primaryTrack;
   if (isProviderGenericArtistName(primaryTrack.artist)) return primaryTrack;
 
   const rawTitleWithoutOfficial = (primaryTrack.title || '')
@@ -185,10 +281,10 @@ async function tryResolveAtvCounterpart(
   if (!targetTitleNorm || !targetArtist) return primaryTrack;
 
   try {
-    const data = await postYtmSearch(
-      `${targetArtist} ${meta.cleanTitle}`,
-      YTM_SONGS_SEARCH_PARAMS,
-      4000
+    const data = await withTimeout(
+      postYtmSearch(`${targetArtist} ${meta.cleanTitle}`, YTM_SONGS_SEARCH_PARAMS, timeoutMs),
+      timeoutMs,
+      null
     );
     if (!data) return primaryTrack;
 
@@ -225,36 +321,53 @@ async function tryResolveAtvCounterpart(
 
 export interface ResolveDirectLinkDeps {
   getAudioStream: (mediaId: string) => Promise<AudioStreamResult>;
+  hasMockedAudioStream?: () => boolean;
+  getCachedStream?: (mediaId: string) => AudioStreamResult | undefined;
+  cacheStream?: (mediaId: string, stream: AudioStreamResult) => void;
+  postPlayer?: InnerTubeClient['postPlayer'];
+  fetchOEmbed?: InnerTubeClient['fetchOEmbed'];
+  postYtmNext?: InnerTubeClient['postYtmNext'];
   getRelatedTracks: (
     mediaId: string,
     trackTitle?: string,
-    trackArtist?: string
+    trackArtist?: string,
+    timeoutMs?: number
   ) => Promise<TrackSummary[]>;
-  searchArtists: (query: string, limit?: number) => Promise<ArtistSearchResult[]>;
+  hasMockedRelatedTracks?: () => boolean;
+  searchArtists: (
+    query: string,
+    limit?: number,
+    timeoutMs?: number
+  ) => Promise<ArtistSearchResult[]>;
   postYtmBrowse: InnerTubeClient['postYtmBrowse'];
   postYtmSearch?: InnerTubeClient['postYtmSearch'];
+  budgetMs?: number;
+}
+
+interface ResolvedInitialTrack {
+  initialTrack: TrackSummary;
+  prefetchedRelated: TrackSummary[] | null;
 }
 
 export function createResolveDirectLinkUseCase({
   getAudioStream,
+  hasMockedAudioStream,
+  getCachedStream,
+  cacheStream,
+  postPlayer,
+  fetchOEmbed,
+  postYtmNext,
   getRelatedTracks,
+  hasMockedRelatedTracks,
   searchArtists,
   postYtmBrowse,
   postYtmSearch,
+  budgetMs = DEFAULT_DIRECT_LINK_BUDGET_MS,
 }: ResolveDirectLinkDeps) {
-  return async function resolveDirectLink(videoId: string): Promise<SearchPageResult> {
-    let stream: AudioStreamResult;
-    try {
-      stream = await getAudioStream(videoId);
-    } catch {
-      throw new Error(
-        'Não foi possível carregar esta música a partir do link informado. Verifique se ele está correto e disponível.'
-      );
-    }
-
+  function buildTrackFromStream(videoId: string, stream: AudioStreamResult): TrackSummary {
     const initialId = stream.videoId || videoId;
     const duration = Math.max(0, Math.floor(stream.duration || 0));
-    const initialTrack: TrackSummary = {
+    return {
       id: initialId,
       title: stream.title || 'Faixa Desconhecida',
       artist: stream.artist || 'Artista Desconhecido',
@@ -263,8 +376,177 @@ export function createResolveDirectLinkUseCase({
       thumbnailUrl:
         stream.thumbnailUrl || `https://i.ytimg.com/vi/${initialId}/hqdefault.jpg`,
     };
+  }
 
-    const primaryTrack = await tryResolveAtvCounterpart(initialTrack, postYtmSearch);
+  async function resolveInitialTrack(
+    videoId: string,
+    remainingMs: () => number
+  ): Promise<ResolvedInitialTrack> {
+    if (hasMockedAudioStream?.() || !postPlayer) {
+      const metadataBudget = Math.min(6_000, remainingMs());
+      try {
+        const stream = await withTimeoutReject(
+          Promise.resolve().then(() => getAudioStream(videoId)),
+          metadataBudget,
+          'Direct link metadata timeout'
+        );
+        return {
+          initialTrack: buildTrackFromStream(videoId, stream),
+          prefetchedRelated: null,
+        };
+      } catch {
+        throw new Error(DIRECT_LINK_UNAVAILABLE_MESSAGE);
+      }
+    }
+
+    const cached = getCachedStream?.(videoId);
+    if (cached) {
+      return {
+        initialTrack: buildTrackFromStream(videoId, cached),
+        prefetchedRelated: null,
+      };
+    }
+
+    const primaryTimeout = Math.min(PRIMARY_PLAYER_TIMEOUT_MS, remainingMs());
+    if (primaryTimeout >= MIN_STAGE_BUDGET_MS) {
+      const pData = await withTimeout(
+        Promise.resolve()
+          .then(() => postPlayer(videoId, primaryTimeout))
+          .catch(() => null),
+        primaryTimeout,
+        null
+      );
+
+      const videoDetails = pData?.videoDetails;
+      const playabilityStatus = pData?.playabilityStatus?.status;
+      if (
+        playabilityStatus !== 'ERROR' &&
+        typeof videoDetails?.title === 'string' &&
+        videoDetails.title.trim()
+      ) {
+        // Aproveita o payload já recebido para aquecer o cache de stream quando houver áudio direto
+        if (cacheStream && playabilityStatus === 'OK') {
+          try {
+            cacheStream(videoId, parseInnerTubeAudioStream(videoId, pData));
+          } catch {
+            // Sem stream direto no player; ainda assim temos metadados completos
+          }
+        }
+
+        const title = videoDetails.title.trim();
+        const duration = Math.max(0, parseInt(videoDetails.lengthSeconds || '0', 10) || 0);
+        const artist = resolveStreamArtist(
+          videoDetails.author,
+          title,
+          videoDetails.shortDescription
+        );
+        return {
+          initialTrack: {
+            id: videoId,
+            title,
+            artist,
+            duration,
+            formattedDuration: formatDurationSeconds(duration),
+            thumbnailUrl: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+          },
+          prefetchedRelated: null,
+        };
+      }
+    }
+
+    // Fallback leve e paralelo (oEmbed + YTM /next) sem entrar no loop pesado de instâncias Invidious
+    const fallbackTimeout = Math.min(FALLBACK_METADATA_TIMEOUT_MS, remainingMs());
+    if (fallbackTimeout < 150) {
+      throw new Error(DIRECT_LINK_UNAVAILABLE_MESSAGE);
+    }
+
+    const [oembedSettled, nextSettled] = await Promise.allSettled([
+      fetchOEmbed
+        ? withTimeout(
+            Promise.resolve()
+              .then(() => fetchOEmbed(videoId, fallbackTimeout))
+              .catch(() => null),
+            fallbackTimeout,
+            null
+          )
+        : Promise.resolve(null),
+      postYtmNext
+        ? withTimeout(
+            Promise.resolve()
+              .then(() => postYtmNext(videoId, undefined, fallbackTimeout))
+              .catch(() => null),
+            fallbackTimeout,
+            null
+          )
+        : Promise.resolve(null),
+    ]);
+
+    const oembed = oembedSettled.status === 'fulfilled' ? oembedSettled.value : null;
+    const nextData = nextSettled.status === 'fulfilled' ? nextSettled.value : null;
+
+    const tabs =
+      nextData?.contents?.singleColumnMusicWatchNextResultsRenderer?.tabbedRenderer
+        ?.watchNextTabbedResultsRenderer?.tabs;
+    const currentTab =
+      tabs?.[0]?.tabRenderer?.content?.musicQueueRenderer?.content
+        ?.playlistPanelRenderer?.contents;
+    const parsedNext = currentTab ? parsePlaylistPanelItems(currentTab, videoId) : null;
+    const seedTrack = parsedNext?.seedTrack;
+
+    const oembedTitle = typeof oembed?.title === 'string' ? oembed.title.trim() : '';
+    if (!oembedTitle && !seedTrack) {
+      throw new Error(DIRECT_LINK_UNAVAILABLE_MESSAGE);
+    }
+
+    const oembedArtist = oembedTitle
+      ? resolveStreamArtist(oembed?.author_name, oembedTitle, null)
+      : '';
+    const title = oembedTitle || seedTrack!.title;
+    const artist =
+      seedTrack?.artist && !isProviderGenericArtistName(seedTrack.artist)
+        ? pickPreferredTrackArtist(seedTrack.artist, oembedArtist, {
+            trackTitle: seedTrack.title,
+            streamTitle: oembedTitle || undefined,
+            streamAuthor: oembed?.author_name,
+            isOfficialArtTrack: false,
+          })
+        : oembedArtist || seedTrack?.artist || 'Artista Desconhecido';
+    const duration = Math.max(0, Math.floor(seedTrack?.duration || 0));
+    const thumbnailUrl =
+      seedTrack?.thumbnailUrl || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+
+    return {
+      initialTrack: {
+        id: videoId,
+        title,
+        artist,
+        duration,
+        formattedDuration: formatDurationSeconds(duration),
+        thumbnailUrl,
+      },
+      prefetchedRelated:
+        parsedNext && parsedNext.tracks.length > 0 ? parsedNext.tracks : null,
+    };
+  }
+
+  return async function resolveDirectLink(videoId: string): Promise<SearchPageResult> {
+    const deadline = Date.now() + budgetMs;
+    const remainingMs = () => Math.max(0, deadline - Date.now());
+
+    const { initialTrack, prefetchedRelated } = await resolveInitialTrack(
+      videoId,
+      remainingMs
+    );
+
+    const remForAtv = remainingMs();
+    const primaryTrack =
+      remForAtv >= 2_200
+        ? await tryResolveAtvCounterpart(
+            initialTrack,
+            postYtmSearch,
+            Math.min(ATV_SEARCH_TIMEOUT_MS, remForAtv - 1_200)
+          )
+        : initialTrack;
     const resolvedId = primaryTrack.id;
 
     const extractedMeta = extractTrackMetadata(primaryTrack.title, primaryTrack.artist);
@@ -296,20 +578,60 @@ export function createResolveDirectLinkUseCase({
       addPrimarySeed(rightSideTitleCandidate, true);
     }
 
-    const [rawRelated, ...primaryArtistBatches] = await Promise.all([
-      Promise.resolve()
-        .then(() => getRelatedTracks(resolvedId, primaryTrack.title, primaryTrack.artist))
-        .catch(() => [] as TrackSummary[]),
-      ...primarySeeds.map(({ name }) =>
-        Promise.resolve()
-          .then(() => searchArtists(name, 4))
-          .catch(() => [] as ArtistSearchResult[])
-      ),
-    ]);
+    const canReusePrefetchedRelated = Boolean(
+      prefetchedRelated &&
+        resolvedId === initialTrack.id &&
+        !hasMockedRelatedTracks?.()
+    );
+
+    const enrichBudget = Math.min(ENRICHMENT_TIMEOUT_MS, remainingMs());
+    let rawRelated: TrackSummary[] = [];
+    let primaryArtistBatches: ArtistSearchResult[][] = [];
+
+    if (enrichBudget >= MIN_STAGE_BUDGET_MS) {
+      const relatedPromise = canReusePrefetchedRelated
+        ? Promise.resolve(prefetchedRelated!)
+        : withTimeout(
+            Promise.resolve()
+              .then(() =>
+                getRelatedTracks(
+                  resolvedId,
+                  primaryTrack.title,
+                  primaryTrack.artist,
+                  enrichBudget
+                )
+              )
+              .catch(() => [] as TrackSummary[]),
+            enrichBudget,
+            [] as TrackSummary[]
+          );
+
+      const primaryArtistPromises = primarySeeds.map(({ name }) =>
+        withTimeout(
+          Promise.resolve()
+            .then(() => searchArtists(name, 4, enrichBudget))
+            .catch(() => [] as ArtistSearchResult[]),
+          enrichBudget,
+          [] as ArtistSearchResult[]
+        )
+      );
+
+      const [relatedSettled, ...primaryArtistSettled] = await Promise.allSettled([
+        relatedPromise,
+        ...primaryArtistPromises,
+      ]);
+
+      rawRelated = relatedSettled.status === 'fulfilled' ? relatedSettled.value || [] : [];
+      primaryArtistBatches = primaryArtistSettled.map((res) =>
+        res.status === 'fulfilled' ? res.value || [] : []
+      );
+    } else if (canReusePrefetchedRelated) {
+      rawRelated = prefetchedRelated!;
+    }
 
     const seenIds = new Set<string>([primaryTrack.id]);
     const uniqueRelated: TrackSummary[] = [];
-    for (const item of rawRelated || []) {
+    for (const item of rawRelated) {
       if (!item?.id || seenIds.has(item.id)) continue;
       seenIds.add(item.id);
       uniqueRelated.push(item);
@@ -340,16 +662,25 @@ export function createResolveDirectLinkUseCase({
       .slice(0, 6)
       .map((entry) => entry.name);
 
-    const relatedArtistBatches =
-      relatedSeeds.length > 0
-        ? await Promise.all(
-            relatedSeeds.map((seed) =>
-              Promise.resolve()
-                .then(() => searchArtists(seed, 4))
-                .catch(() => [] as ArtistSearchResult[])
-            )
+    const remRelatedArtists = remainingMs();
+    let relatedArtistBatches: ArtistSearchResult[][] = [];
+    if (relatedSeeds.length > 0 && remRelatedArtists >= MIN_STAGE_BUDGET_MS) {
+      const relatedArtistsTimeout = Math.min(RELATED_ARTISTS_TIMEOUT_MS, remRelatedArtists);
+      const settledRelatedArtists = await Promise.allSettled(
+        relatedSeeds.map((seed) =>
+          withTimeout(
+            Promise.resolve()
+              .then(() => searchArtists(seed, 4, relatedArtistsTimeout))
+              .catch(() => [] as ArtistSearchResult[]),
+            relatedArtistsTimeout,
+            [] as ArtistSearchResult[]
           )
-        : [];
+        )
+      );
+      relatedArtistBatches = settledRelatedArtists.map((res) =>
+        res.status === 'fulfilled' ? res.value || [] : []
+      );
+    }
 
     const artists: ArtistSearchResult[] = [];
     const seenArtistIds = new Set<string>();
@@ -373,7 +704,19 @@ export function createResolveDirectLinkUseCase({
       appendArtist(pickBestArtistMatch(relatedArtistBatches[idx] || [], seed, true));
     });
 
-    const expandedArtists = await expandSingleArtistWithSimilar(artists, postYtmBrowse);
+    const remBrowse = remainingMs();
+    const expandedArtists =
+      artists.length === 1 && artists[0]?.id?.startsWith('UC') && remBrowse >= MIN_STAGE_BUDGET_MS
+        ? await withTimeout(
+            expandSingleArtistWithSimilar(
+              artists,
+              postYtmBrowse,
+              Math.min(BROWSE_SIMILAR_TIMEOUT_MS, remBrowse)
+            ),
+            Math.min(BROWSE_SIMILAR_TIMEOUT_MS, remBrowse),
+            artists
+          )
+        : artists;
 
     return {
       tracks: [primaryTrack, ...uniqueRelated],

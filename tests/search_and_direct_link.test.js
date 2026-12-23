@@ -1947,4 +1947,510 @@ test('Title Pre-Cure & Relative Lead: searchTracksPage promotes COLORS video to 
   }
 });
 
+test('Direct Link Regression: parses https://youtu.be/d-JBBNg8YKs?is=... (and variants) and resolves lightweight metadata without touching Invidious', async () => {
+  const originalFetch = global.fetch;
+  const variants = [
+    'https://youtu.be/d-JBBNg8YKs?is=ayS0lW71fjrW-wSr',
+    'https://youtu.be/d-JBBNg8YKs?si=ayS0lW71fjrW-wSr',
+    'https://youtu.be/d-JBBNg8YKs?feature=share',
+    'https://music.youtube.com/watch?v=d-JBBNg8YKs&si=abc',
+    'https://m.youtube.com/watch?v=d-JBBNg8YKs&feature=share',
+    'https://m.youtube.com/shorts/d-JBBNg8YKs?feature=share',
+    'youtu.be/d-JBBNg8YKs?is=ayS0lW71fjrW-wSr',
+    'music.youtube.com/watch?v=d-JBBNg8YKs',
+  ];
+
+  for (const url of variants) {
+    assert.strictEqual(
+      provider.extractDirectMediaId(url),
+      'd-JBBNg8YKs',
+      `Failed to extract direct media ID from: ${url}`
+    );
+  }
+
+  const fetchedUrls = [];
+  let includeStreamingData = false;
+
+  try {
+    global.fetch = async (url, init) => {
+      const urlStr = String(url);
+      fetchedUrls.push(urlStr);
+
+      if (urlStr.includes('/youtubei/v1/visitor_id')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ responseContext: { visitorData: 'vis_direct_1' } }),
+        };
+      }
+      if (urlStr.includes('/youtubei/v1/player')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            playabilityStatus: { status: 'OK' },
+            videoDetails: {
+              videoId: 'd-JBBNg8YKs',
+              title: 'Nights',
+              author: 'Frank Ocean - Topic',
+              lengthSeconds: '307',
+              shortDescription:
+                'Provided to YouTube by Boys Don\'t Cry\n\nNights · Frank Ocean\n\nBlonde',
+            },
+            ...(includeStreamingData
+              ? {
+                  streamingData: {
+                    adaptiveFormats: [
+                      {
+                        itag: 140,
+                        url: 'https://rr1---sn.googlevideo.com/videoplayback?id=d-JBBNg8YKs',
+                        mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+                        bitrate: 131072,
+                      },
+                    ],
+                  },
+                }
+              : {}),
+          }),
+        };
+      }
+      if (urlStr.includes('/youtubei/v1/next')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            contents: {
+              singleColumnMusicWatchNextResultsRenderer: {
+                tabbedRenderer: {
+                  watchNextTabbedResultsRenderer: {
+                    tabs: [
+                      {
+                        tabRenderer: {
+                          content: {
+                            musicQueueRenderer: {
+                              content: {
+                                playlistPanelRenderer: {
+                                  contents: [
+                                    {
+                                      playlistPanelVideoRenderer: {
+                                        videoId: 'd-JBBNg8YKs',
+                                        title: { runs: [{ text: 'Nights' }] },
+                                        shortBylineText: { runs: [{ text: 'Frank Ocean' }] },
+                                        lengthText: { runs: [{ text: '5:07' }] },
+                                      },
+                                    },
+                                    {
+                                      playlistPanelVideoRenderer: {
+                                        videoId: 'rel_blonde_1',
+                                        title: { runs: [{ text: 'Pink + White' }] },
+                                        shortBylineText: { runs: [{ text: 'Frank Ocean' }] },
+                                        lengthText: { runs: [{ text: '3:04' }] },
+                                      },
+                                    },
+                                    {
+                                      playlistPanelVideoRenderer: {
+                                        videoId: 'rel_blonde_2',
+                                        title: { runs: [{ text: 'Self Control' }] },
+                                        shortBylineText: { runs: [{ text: 'Frank Ocean' }] },
+                                        lengthText: { runs: [{ text: '4:09' }] },
+                                      },
+                                    },
+                                  ],
+                                },
+                              },
+                            },
+                          },
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          }),
+        };
+      }
+      if (urlStr.includes('music.youtube.com/youtubei/v1/search')) {
+        const body = JSON.parse(init?.body || '{}');
+        // Artist search returns Frank Ocean; songs ATV search returns empty so exact ID stays
+        if (body.params === 'EgWKAQIgAWoKEAkQChADEAUQBA%3D%3D') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              contents: {
+                tabbedSearchResultsRenderer: {
+                  tabs: [
+                    {
+                      tabRenderer: {
+                        content: {
+                          sectionListRenderer: {
+                            contents: [
+                              {
+                                musicShelfRenderer: {
+                                  contents: [
+                                    {
+                                      musicResponsiveListItemRenderer: {
+                                        navigationEndpoint: {
+                                          browseEndpoint: { browseId: 'UCfrankocean' },
+                                        },
+                                        flexColumns: [
+                                          {
+                                            musicResponsiveListItemFlexColumnRenderer: {
+                                              text: { runs: [{ text: 'Frank Ocean' }] },
+                                            },
+                                          },
+                                          {
+                                            musicResponsiveListItemFlexColumnRenderer: {
+                                              text: { runs: [{ text: 'Artista' }] },
+                                            },
+                                          },
+                                        ],
+                                      },
+                                    },
+                                  ],
+                                },
+                              },
+                            ],
+                          },
+                        },
+                      },
+                    },
+                  ],
+                },
+              },
+            }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      }
+      if (urlStr.includes('/youtubei/v1/browse')) {
+        return { ok: true, status: 200, json: async () => ({}) };
+      }
+      throw new Error(`Unexpected URL in direct-link test: ${urlStr}`);
+    };
+
+    // 1. Even when /player omits streamingData, direct link still resolves exact metadata without touching Invidious
+    const directProvider = provider.createDefaultMediaProvider();
+    const page = await directProvider.searchTracksPage(
+      'https://youtu.be/d-JBBNg8YKs?is=ayS0lW71fjrW-wSr',
+      { targetCount: 30 }
+    );
+    assert.strictEqual(page.tracks[0].id, 'd-JBBNg8YKs');
+    assert.strictEqual(page.tracks[0].title, 'Nights');
+    assert.strictEqual(page.tracks[0].artist, 'Frank Ocean');
+    assert.strictEqual(page.tracks[0].duration, 307);
+    assert.strictEqual(page.tracks[0].formattedDuration, '5:07');
+    assert.strictEqual(page.tracks[0].thumbnailUrl, 'https://i.ytimg.com/vi/d-JBBNg8YKs/hqdefault.jpg');
+    assert.deepStrictEqual(
+      page.tracks.slice(1).map((t) => t.id),
+      ['rel_blonde_1', 'rel_blonde_2']
+    );
+    assert.strictEqual(page.artists[0].id, 'UCfrankocean');
+    assert.strictEqual(page.continuationToken, null);
+    assert.strictEqual(
+      fetchedUrls.some((u) => u.includes('invidious') || u.includes('inv.nadeko')),
+      false,
+      'Direct link metadata resolution must never enter slow Invidious fallback loop'
+    );
+
+    // 2. When /player includes streamingData, streamCache is warmed for instant playback
+    includeStreamingData = true;
+    const warmProvider = provider.createDefaultMediaProvider();
+    await warmProvider.searchTracksPage('https://youtu.be/d-JBBNg8YKs?is=ayS0lW71fjrW-wSr', {
+      targetCount: 30,
+    });
+    const callsAfterSearch = fetchedUrls.length;
+    const cachedStream = await warmProvider.getAudioStream('d-JBBNg8YKs');
+    assert.strictEqual(cachedStream.videoId, 'd-JBBNg8YKs');
+    assert.strictEqual(
+      fetchedUrls.length,
+      callsAfterSearch,
+      'getAudioStream after direct-link /player hit should reuse warmed stream cache'
+    );
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('Direct Link Budget: hanging related tracks, artists, and ATV degrade gracefully and return exact track well below 15s RPC timeout', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const originalFetch = global.fetch;
+  let abortedCount = 0;
+
+  const hangingFetch = (_url, init) =>
+    new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => {
+        abortedCount += 1;
+        const err = new Error('Aborted');
+        err.name = 'AbortError';
+        reject(err);
+      });
+    });
+
+  try {
+    global.fetch = (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/youtubei/v1/visitor_id')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ responseContext: { visitorData: 'vis_fast' } }),
+        });
+      }
+      if (urlStr.includes('/youtubei/v1/player')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            playabilityStatus: { status: 'OK' },
+            videoDetails: {
+              videoId: 'd-JBBNg8YKs',
+              title: 'Direct Song',
+              author: 'Direct Artist',
+              lengthSeconds: '215',
+            },
+          }),
+        });
+      }
+      // ATV search, /next related tracks, artist search, and /browse all hang forever until aborted
+      return hangingFetch(url, init);
+    };
+
+    const directProvider = provider.createDefaultMediaProvider();
+    const startedAt = Date.now();
+    let settled = false;
+    let resolvedPage = null;
+
+    const searchPromise = directProvider
+      .searchTracksPage('https://youtu.be/d-JBBNg8YKs?is=ayS0lW71fjrW-wSr', { targetCount: 30 })
+      .then((res) => {
+        settled = true;
+        resolvedPage = res;
+      });
+
+    // Advance virtual clock in 250ms steps up to 11s (still far below 15s host RPC timeout)
+    for (let elapsed = 0; elapsed < 11_000 && !settled; elapsed += 250) {
+      t.mock.timers.tick(250);
+      await new Promise((r) => setImmediate(r));
+    }
+
+    await searchPromise;
+    const totalElapsedMs = Date.now() - startedAt;
+
+    assert.ok(settled, 'searchTracksPage must resolve before 11s even when enrichment hangs');
+    assert.ok(
+      totalElapsedMs <= 10_000,
+      `Expected resolution <= 10000ms (below 15000ms RPC timeout), took ${totalElapsedMs}ms`
+    );
+    assert.ok(abortedCount >= 2, `Expected hanging fetches to be aborted via AbortSignal, got ${abortedCount}`);
+    assert.strictEqual(resolvedPage.tracks.length, 1);
+    assert.strictEqual(resolvedPage.tracks[0].id, 'd-JBBNg8YKs');
+    assert.strictEqual(resolvedPage.tracks[0].title, 'Direct Song');
+    assert.strictEqual(resolvedPage.tracks[0].artist, 'Direct Artist');
+    assert.strictEqual(resolvedPage.tracks[0].duration, 215);
+    assert.strictEqual(resolvedPage.tracks[0].formattedDuration, '3:35');
+    assert.deepStrictEqual(resolvedPage.artists, []);
+    assert.strictEqual(resolvedPage.continuationToken, null);
+  } finally {
+    t.mock.timers.reset();
+    global.fetch = originalFetch;
+  }
+});
+
+test('Direct Link Fallback: slow/failing primary metadata falls back to parallel oEmbed + YTM /next within budget and reuses prefetched related tracks', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const originalFetch = global.fetch;
+
+  const hangingFetch = (_url, init) =>
+    new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => {
+        const err = new Error('Aborted');
+        err.name = 'AbortError';
+        reject(err);
+      });
+    });
+
+  try {
+    // Scenario A: visitor_id hangs -> aborts quickly -> parallel oEmbed + /next succeeds & reuses related tracks
+    let visitorAborted = false;
+    let nextCalls = 0;
+    let invidiousCalls = 0;
+
+    global.fetch = (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.includes('invidious') || urlStr.includes('inv.nadeko')) {
+        invidiousCalls += 1;
+        return hangingFetch(url, init);
+      }
+      if (urlStr.includes('/youtubei/v1/visitor_id')) {
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            visitorAborted = true;
+            const err = new Error('Aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      }
+      if (urlStr.includes('youtube.com/oembed')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            title: 'Fallback Artist - Direct Fallback Song',
+            author_name: 'Fallback Artist',
+          }),
+        });
+      }
+      if (urlStr.includes('music.youtube.com/youtubei/v1/next')) {
+        nextCalls += 1;
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            contents: {
+              singleColumnMusicWatchNextResultsRenderer: {
+                tabbedRenderer: {
+                  watchNextTabbedResultsRenderer: {
+                    tabs: [
+                      {
+                        tabRenderer: {
+                          content: {
+                            musicQueueRenderer: {
+                              content: {
+                                playlistPanelRenderer: {
+                                  contents: [
+                                    {
+                                      playlistPanelVideoRenderer: {
+                                        videoId: 'd-JBBNg8YKs',
+                                        title: { runs: [{ text: 'Direct Fallback Song' }] },
+                                        shortBylineText: { runs: [{ text: 'Fallback Artist' }] },
+                                        lengthText: { runs: [{ text: '3:42' }] },
+                                      },
+                                    },
+                                    {
+                                      playlistPanelVideoRenderer: {
+                                        videoId: 'prefetched_rel_1',
+                                        title: { runs: [{ text: 'Related One' }] },
+                                        shortBylineText: { runs: [{ text: 'Fallback Artist' }] },
+                                        lengthText: { runs: [{ text: '3:10' }] },
+                                      },
+                                    },
+                                  ],
+                                },
+                              },
+                            },
+                          },
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          }),
+        });
+      }
+      if (urlStr.includes('music.youtube.com/youtubei/v1/search')) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
+      }
+      return Promise.resolve({ ok: false, status: 404 });
+    };
+
+    const providerA = provider.createDefaultMediaProvider();
+    const startA = Date.now();
+    let settledA = false;
+    let pageA = null;
+    const promiseA = providerA
+      .searchTracksPage('https://youtu.be/d-JBBNg8YKs?is=ayS0lW71fjrW-wSr', { targetCount: 30 })
+      .then((res) => {
+        settledA = true;
+        pageA = res;
+      });
+
+    for (let elapsed = 0; elapsed < 6_000 && !settledA; elapsed += 200) {
+      t.mock.timers.tick(200);
+      await new Promise((r) => setImmediate(r));
+    }
+    await promiseA;
+    const elapsedA = Date.now() - startA;
+
+    assert.strictEqual(visitorAborted, true, 'Hung visitor_id must be aborted quickly');
+    assert.strictEqual(invidiousCalls, 0, 'Must never fall back to slow Invidious instances');
+    assert.strictEqual(nextCalls, 1, 'Must reuse prefetched /next related tracks without calling /next twice');
+    assert.ok(elapsedA <= 2_000, `Expected fast fallback <= 2000ms, took ${elapsedA}ms`);
+    assert.strictEqual(pageA.tracks[0].id, 'd-JBBNg8YKs');
+    assert.strictEqual(pageA.tracks[0].duration, 222);
+    assert.strictEqual(pageA.tracks[0].formattedDuration, '3:42');
+    assert.strictEqual(pageA.tracks[0].artist, 'Fallback Artist');
+    assert.strictEqual(pageA.tracks[1].id, 'prefetched_rel_1');
+    assert.strictEqual(pageA.continuationToken, null);
+
+    // Scenario B: primary /player returns HTTP 503 AND /next + /search hang; oEmbed alone still returns exact track <= 10s
+    global.fetch = (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/youtubei/v1/visitor_id') || urlStr.includes('/youtubei/v1/player')) {
+        return Promise.resolve({ ok: false, status: 503 });
+      }
+      if (urlStr.includes('youtube.com/oembed')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            title: 'Solo Track',
+            author_name: 'Solo Artist',
+          }),
+        });
+      }
+      return hangingFetch(url, init);
+    };
+
+    const providerB = provider.createDefaultMediaProvider();
+    const startB = Date.now();
+    let settledB = false;
+    let pageB = null;
+    const promiseB = providerB
+      .searchTracksPage('https://youtu.be/d-JBBNg8YKs?is=ayS0lW71fjrW-wSr', { targetCount: 30 })
+      .then((res) => {
+        settledB = true;
+        pageB = res;
+      });
+
+    for (let elapsed = 0; elapsed < 11_000 && !settledB; elapsed += 250) {
+      t.mock.timers.tick(250);
+      await new Promise((r) => setImmediate(r));
+    }
+    await promiseB;
+    const elapsedB = Date.now() - startB;
+
+    assert.ok(settledB);
+    assert.ok(elapsedB <= 10_000, `Expected oEmbed-only fallback <= 10000ms, took ${elapsedB}ms`);
+    assert.strictEqual(pageB.tracks.length, 1);
+    assert.strictEqual(pageB.tracks[0].id, 'd-JBBNg8YKs');
+    assert.strictEqual(pageB.tracks[0].title, 'Solo Track');
+    assert.strictEqual(pageB.tracks[0].artist, 'Solo Artist');
+    assert.deepStrictEqual(pageB.artists, []);
+    assert.strictEqual(pageB.continuationToken, null);
+
+    // Scenario C: all metadata sources return 404 -> fails fast with neutral error message
+    global.fetch = () => Promise.resolve({ ok: false, status: 404 });
+    const providerC = provider.createDefaultMediaProvider();
+    await assert.rejects(
+      () => providerC.searchTracksPage('https://youtu.be/00000000000', { targetCount: 30 }),
+      (err) => {
+        assert.ok(err instanceof Error);
+        assert.strictEqual(/youtube/i.test(err.message), false);
+        assert.ok(err.message.includes('música'));
+        return true;
+      }
+    );
+  } finally {
+    t.mock.timers.reset();
+    global.fetch = originalFetch;
+  }
+});
+
+
+
 
