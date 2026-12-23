@@ -114,6 +114,7 @@ export function createDefaultMediaProvider(hooks?: MediaProviderHooks): MediaPro
   const radioAndRelated = createRadioAndRelatedUseCases({
     innerTube,
     searchTracks: resolveSearchTracks,
+    searchArtists: resolveSearchArtists,
     getCachedStream: (id) => streamUseCase.getCached(id),
   });
 
@@ -177,7 +178,10 @@ export function createDefaultMediaProvider(hooks?: MediaProviderHooks): MediaPro
     getArtistTopTracks: artistAndAlbum.getArtistTopTracks,
     getAlbumDetail: artistAndAlbum.getAlbumDetail,
     getArtistProfile: artistAndAlbum.getArtistProfile,
-    clearArtistAndAlbumCaches: artistAndAlbum.clearArtistAndAlbumCaches,
+    clearArtistAndAlbumCaches: () => {
+      artistAndAlbum.clearArtistAndAlbumCaches();
+      radioAndRelated.clearRadioCaches();
+    },
     getExternalImportSources: externalImport.getExternalImportSources,
     getExternalImportScript: externalImport.getExternalImportScript,
   };

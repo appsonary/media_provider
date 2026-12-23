@@ -44,7 +44,8 @@ export interface InnerTubeClient {
   postYtmNext(
     videoId: string,
     continuationToken?: string,
-    timeoutMs?: number
+    timeoutMs?: number,
+    options?: { playlistId?: string; params?: string }
   ): Promise<any | null>;
   postYtmBrowse(browseId: string, params?: string, timeoutMs?: number): Promise<any | null>;
   fetchOEmbed?(
@@ -301,12 +302,15 @@ export function createInnerTubeClient({
     async postYtmNext(
       videoId: string,
       continuationToken?: string,
-      timeoutMs: number = 8000
+      timeoutMs: number = 8000,
+      options?: { playlistId?: string; params?: string }
     ): Promise<any | null> {
+      const playlistId = options?.playlistId ?? (videoId ? `RDAMVM${videoId}` : undefined);
       const payload: Record<string, unknown> = {
         context: YTM_WEB_REMIX_CONTEXT,
-        videoId,
-        playlistId: `RDAMVM${videoId}`,
+        ...(videoId ? { videoId } : {}),
+        ...(playlistId ? { playlistId } : {}),
+        ...(options?.params ? { params: options.params } : {}),
         isAudioOnly: true,
         enablePersistentPlaylistPanel: true,
       };

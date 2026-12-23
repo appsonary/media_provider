@@ -189,6 +189,42 @@ export function extractBrowseSections(data: any): any[] {
   ];
 }
 
+export interface ArtistRadioEndpoint {
+  playlistId: string;
+  videoId?: string;
+  params?: string;
+}
+
+/**
+ * Extrai o endpoint oficial de Rádio/Mix do artista (`RDEM...`, ou `RDAO...` em fallback)
+ * a partir do header de /youtubei/v1/browse de um canal de artista do YouTube Music.
+ */
+export function extractArtistRadioEndpoint(data: any): ArtistRadioEndpoint | null {
+  const header =
+    data?.header?.musicImmersiveHeaderRenderer ||
+    data?.header?.musicVisualHeaderRenderer ||
+    data?.header?.musicHeaderRenderer;
+  if (!header) return null;
+
+  const candidates = [
+    header?.startRadioButton?.buttonRenderer?.navigationEndpoint,
+    header?.playButton?.buttonRenderer?.navigationEndpoint,
+  ];
+
+  for (const nav of candidates) {
+    const ep = nav?.watchEndpoint || nav?.watchPlaylistEndpoint;
+    if (typeof ep?.playlistId === 'string' && ep.playlistId) {
+      return {
+        playlistId: ep.playlistId,
+        ...(typeof ep.videoId === 'string' && ep.videoId ? { videoId: ep.videoId } : {}),
+        ...(typeof ep.params === 'string' && ep.params ? { params: ep.params } : {}),
+      };
+    }
+  }
+
+  return null;
+}
+
 export interface ParsedArtistBrowse {
   topTracks: TrackSummary[];
   songsBrowseId?: string;
