@@ -631,6 +631,14 @@ test('Album API: preserves short intro/interlude tracks (< 45s) and falls back t
           formattedDuration: '3:05',
           thumbnailUrl: 'https://example.com/ht.jpg',
         },
+        {
+          id: 'ht_short',
+          title: 'Interlude',
+          artist: 'Linkin Park',
+          duration: 26,
+          formattedDuration: '0:26',
+          thumbnailUrl: 'https://example.com/ht.jpg',
+        },
       ];
     };
 
@@ -639,8 +647,14 @@ test('Album API: preserves short intro/interlude tracks (< 45s) and falls back t
       artist: 'Linkin Park',
       type: 'album',
     });
-    assert.strictEqual(fallbackAlbum.tracks.length, 1);
-    assert.strictEqual(fallbackAlbum.tracks[0].id, 'ht_1');
+    assert.deepStrictEqual(
+      fallbackAlbum.tracks.map((t) => t.id),
+      ['ht_1', 'ht_short'],
+      'Fallback must preserve short (< 45s) tracks returned by searchTracks'
+    );
+
+    const fallbackProfile = await api.getArtistProfile('Linkin Park Hybrid Theory', 'UC_ht_fail');
+    assert.ok(fallbackProfile.topTracks.some((t) => t.id === 'ht_short'));
   } finally {
     global.fetch = originalFetch;
     api.searchTracks = originalSearchTracks;

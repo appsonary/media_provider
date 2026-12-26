@@ -155,10 +155,9 @@ const YTM_STATS_LABEL_REGEX =
   /^(?:tocou\s|\d[\d.,\s]*(?:mil|mi|bi|k|m|b)?\s*(?:de\s+)?(?:plays?|visualizaç(?:ões|ão)|reproduç(?:ões|ão)|views?|ouvintes|listeners?))/i;
 
 const VIDEO_VARIANT_QUERY_REGEX =
-  /\b(?:slowed|reverb|sped\s*up|nightcore|8d|remix|cover|karaoke|instrumental|live|ao\s*vivo|acoustic|ac[uú]stico|unreleased|mashup|edit|lyric\s*video|official\s*video|clipe)\b/i;
+  /\b(?:slowed|reverb|sped\s*up|nightcore|8d|remix|cover|karaoke|instrumental|live|ao\s*vivo|acoustic|ac[uú]stico|unreleased|mashup|edit|lyric\s*video|official\s*video|clipe|tiny\s*desk|colors\s*show|live\s*session|session|demo|dvd)\b/i;
 
-const VIDEO_VARIANT_TOKEN_REGEX =
-  /\b(?:slowed|reverb|sped\s*up|nightcore|8d|remix|cover|karaoke|instrumental|live|ao\s*vivo|acoustic|ac[uú]stico|unreleased|mashup|edit|lyric\s*video|official\s*video|clipe)\b/gi;
+const VIDEO_VARIANT_TOKEN_REGEX = new RegExp(VIDEO_VARIANT_QUERY_REGEX.source, 'gi');
 
 export function queryRequestsVideoVariant(query: string): boolean {
   return VIDEO_VARIANT_QUERY_REGEX.test(query || '');
@@ -367,7 +366,12 @@ function parseYtmSearchTrackItem(
     thumbnailUrl,
   };
 
-  return isValidMusicTrack(candidate) ? candidate : null;
+  return isValidMusicTrack(
+    candidate,
+    options?.kind === 'song' ? { allowShort: true } : undefined
+  )
+    ? candidate
+    : null;
 }
 
 export function parseYtmSearchTracksResponse(
@@ -429,19 +433,31 @@ export function extractQueryTokens(query: string): string[] {
   return tokens;
 }
 
+function haystackHasQueryToken(paddedHaystack: string, tok: string): boolean {
+  // Tokens curtos (< 4 chars, ex: "me", "no") exigem palavra inteira para evitar falso positivo por prefixo ("memories", "not")
+  return paddedHaystack.includes(tok.length < 4 ? ` ${tok} ` : ` ${tok}`);
+}
+
 export function computeTrackQueryCoverage(queryTokens: string[], track: TrackSummary): number {
   if (queryTokens.length === 0) return 0;
   const haystack = ` ${normalizeArtistForMatch(`${track.title || ''} ${track.artist || ''}`)} `;
-  let matched = 0;
-  for (const tok of queryTokens) {
-    // Tokens curtos (< 4 chars, ex: "me", "no") exigem palavra inteira para evitar falso positivo por prefixo ("memories", "not")
-    const hits =
-      tok.length < 4 ? haystack.includes(` ${tok} `) : haystack.includes(` ${tok}`);
-    if (hits) {
-      matched += 1;
-    }
-  }
+  const matched = queryTokens.filter((tok) => haystackHasQueryToken(haystack, tok)).length;
   return matched / queryTokens.length;
+}
+
+/**
+ * Indica se o título casa com ao menos 1 token da query que não seja explicado pelo nome do artista.
+ * Evita que uma faixa qualquer do artista certo ("Summertime Sadness") passe por match de "Lana Del Rey Serial".
+ */
+export function trackTitleMatchesQueryBeyondArtist(
+  queryTokens: string[],
+  track: TrackSummary
+): boolean {
+  const title = ` ${normalizeArtistForMatch(track.title || '')} `;
+  const artist = ` ${normalizeArtistForMatch(track.artist || '')} `;
+  return queryTokens.some(
+    (tok) => !haystackHasQueryToken(artist, tok) && haystackHasQueryToken(title, tok)
+  );
 }
 
 function isKaraokeOrTributeTrack(track: TrackSummary): boolean {
@@ -460,7 +476,11 @@ export function mergeSongFirstResults(
   const anySongMatchesVariant =
     requestedVariants.length > 0 &&
     songs.slice(0, 5).some((song) => titleMatchesRequestedVariants(song.title, requestedVariants));
-  const promoteByVariant = requestedVariants.length > 0 && !anySongMatchesVariant;
+  // Sem vídeo com a variante no título (ex.: Content ID mascara "A COLORS SHOW"), segue para a promoção por relevância
+  const promoteByVariant =
+    requestedVariants.length > 0 &&
+    !anySongMatchesVariant &&
+    videos.some((video) => titleMatchesRequestedVariants(video.title, requestedVariants));
 
   const queryTokens = extractQueryTokens(query);
   const queryAllowsKaraoke = KARAOKE_OR_TRIBUTE_REGEX.test(query || '');

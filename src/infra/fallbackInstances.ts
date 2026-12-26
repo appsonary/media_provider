@@ -82,12 +82,18 @@ export function decodeFallbackCursor(token?: string | null): FallbackCursor | nu
   }
 }
 
+export interface FallbackSearchOptions {
+  timeoutMs?: number;
+  maxPages?: number;
+}
+
 export interface FallbackInstancesClient {
   fetchSearchBatch(
     trimmedQuery: string,
     targetCount: number,
     seenIds: Set<string>,
-    cursor: FallbackCursor | null
+    cursor: FallbackCursor | null,
+    options?: FallbackSearchOptions
   ): Promise<SearchPageResult>;
   fetchAudioStream(cleanId: string): Promise<AudioStreamResult>;
 }
@@ -98,10 +104,13 @@ export interface FallbackInstancesClientDeps {
   retryDelayMs?: number;
 }
 
-function formatInstanceError(err: unknown): string {
+function formatInstanceError(
+  err: unknown,
+  timeoutMs: number = DEFAULT_REQUEST_TIMEOUT_MS
+): string {
   if (err instanceof Error) {
     return err.name === 'AbortError'
-      ? `Timeout (> ${DEFAULT_REQUEST_TIMEOUT_MS}ms)`
+      ? `Timeout (> ${timeoutMs}ms)`
       : err.message;
   }
   return String(err);
@@ -117,13 +126,16 @@ export function createFallbackInstancesClient({
       trimmedQuery: string,
       targetCount: number,
       seenIds: Set<string>,
-      cursor: FallbackCursor | null
+      cursor: FallbackCursor | null,
+      options?: FallbackSearchOptions
     ): Promise<SearchPageResult> {
       const encodedQuery = encodeURIComponent(trimmedQuery);
       const instanceErrors: Record<string, string> = {};
       const candidates = cursor
         ? [{ engine: cursor.engine, baseUrl: cursor.baseUrl }]
         : instances;
+      const maxPages = Math.max(1, options?.maxPages ?? MAX_SEARCH_PAGES_PER_BATCH);
+      const requestTimeoutMs = options?.timeoutMs;
 
       for (const instance of candidates) {
         try {
@@ -131,7 +143,7 @@ export function createFallbackInstancesClient({
           let nextCursor: FallbackCursor | null = cursor;
           let hops = 0;
 
-          while (collected.length < targetCount && hops < MAX_SEARCH_PAGES_PER_BATCH) {
+          while (collected.length < targetCount && hops < maxPages) {
             let requestUrl: string;
             if (instance.engine === 'piped') {
               requestUrl =
@@ -144,7 +156,7 @@ export function createFallbackInstancesClient({
               requestUrl = `${instance.baseUrl}/api/v1/search?q=${encodedQuery}&type=video&page=${pageNum}`;
             }
 
-            const response = await http.fetch(requestUrl);
+            const response = await http.fetch(requestUrl, undefined, requestTimeoutMs);
             if (response.status === 429) {
               throw new Error('HTTP 429: Rate limited');
             }
@@ -203,7 +215,7 @@ export function createFallbackInstancesClient({
           }
           instanceErrors[instance.baseUrl] = 'Nenhum resultado retornado no parse';
         } catch (err: unknown) {
-          instanceErrors[instance.baseUrl] = formatInstanceError(err);
+          instanceErrors[instance.baseUrl] = formatInstanceError(err, requestTimeoutMs);
         }
       }
 

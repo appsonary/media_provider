@@ -35,7 +35,9 @@ import {
   parseInnerTubeSearchResponse,
   parseYouTubeMusicArtistsResponse,
   parseYtmSearchTracksResponse,
+  queryRequestsVideoVariant,
   TITLE_DASH_SEPARATOR_REGEX,
+  trackTitleMatchesQueryBeyondArtist,
 } from '../parsers/searchParsers';
 import {
   expandSingleArtistWithSimilar,
@@ -45,6 +47,8 @@ import {
 const DEFAULT_SEARCH_TARGET_COUNT = 30;
 const FAST_SEARCH_TRACKS_LIMIT = 15;
 const FAST_SEARCH_MIN_SONGS = 3;
+const FAST_SEARCH_HIGH_COVERAGE = 0.75;
+const FAST_FALLBACK_TIMEOUT_MS = 4500;
 const MAX_SEARCH_PAGES_PER_BATCH = 4;
 const MAX_YTM_HOPS = 2;
 const YTM_CURSOR_PREFIX = '__ytm__:';
@@ -185,7 +189,8 @@ export function createSearchCatalogUseCases({
     query: string,
     targetCount: number,
     startCursor: YtmSearchCursor | null,
-    seenIds: Set<string>
+    seenIds: Set<string>,
+    onValidResponse?: () => void
   ): Promise<SearchPageResult> {
     const collected: TrackSummary[] = [];
     let songsToken: string | null = startCursor?.songsToken ?? null;
@@ -204,6 +209,13 @@ export function createSearchCatalogUseCases({
           return null;
         }),
       ]);
+
+      if (
+        (songsRaw && typeof songsRaw === 'object') ||
+        (videosRaw && typeof videosRaw === 'object')
+      ) {
+        onValidResponse?.();
+      }
 
       const songsPage = songsRaw
         ? parseYtmSearchTracksResponse(songsRaw, new Set(seenIds), { kind: 'song' })
@@ -341,13 +353,14 @@ export function createSearchCatalogUseCases({
     query: string,
     targetCount: number,
     startToken: string | null,
-    seenIds: Set<string>
+    seenIds: Set<string>,
+    maxPages: number = MAX_SEARCH_PAGES_PER_BATCH
   ): Promise<SearchPageResult> {
     const collected: TrackSummary[] = [];
     let token: string | null = startToken;
     let hops = 0;
 
-    while (collected.length < targetCount && hops < MAX_SEARCH_PAGES_PER_BATCH) {
+    while (collected.length < targetCount && hops < maxPages) {
       const data = await innerTube.postSearch(query, token);
       const page = parseInnerTubeSearchResponse(data, seenIds);
       collected.push(...page.tracks);
@@ -414,9 +427,14 @@ export function createSearchCatalogUseCases({
           .catch(() => [])
       : null;
 
+    let ytmSucceeded = false;
+    let innerTubeSucceeded = false;
+
     if (!options.continuationToken) {
       try {
-        const ytmRes = await searchYtmSongFirstBatch(trimmed, targetCount, null, seenIds);
+        const ytmRes = await searchYtmSongFirstBatch(trimmed, targetCount, null, seenIds, () => {
+          ytmSucceeded = true;
+        });
         if (ytmRes.tracks.length > 0) {
           const primaryArtists = artistsPromise ? await artistsPromise : [];
           const enrichedArtists = await enrichArtistsFromTracks(
@@ -450,6 +468,7 @@ export function createSearchCatalogUseCases({
           options.continuationToken ?? null,
           seenIds
         );
+        innerTubeSucceeded = true;
         if (innerTubeRes.tracks.length > 0 || options.continuationToken) {
           if (!artistsPromise) {
             return innerTubeRes;
@@ -482,6 +501,12 @@ export function createSearchCatalogUseCases({
           throw err;
         }
       }
+    }
+
+    // Página inicial: YTM ou InnerTube já respondeu saudavelmente sem resultados, então não cascateia para Invidious
+    if (!options.continuationToken && (ytmSucceeded || innerTubeSucceeded)) {
+      const primaryArtists = artistsPromise ? await artistsPromise : [];
+      return { tracks: [], artists: primaryArtists, continuationToken: null };
     }
 
     const fallbackRes = await fallback.fetchSearchBatch(
@@ -527,38 +552,88 @@ export function createSearchCatalogUseCases({
 
     const seenIds = new Set<string>();
     let songs: TrackSummary[] = [];
+    let videos: TrackSummary[] = [];
+    let ytmSucceeded = false;
 
-    try {
-      const songsRaw = await innerTube.postYtmSearch(trimmed, YTM_SONGS_SEARCH_PARAMS, 6000);
-      if (songsRaw) {
+    if (queryRequestsVideoVariant(trimmed)) {
+      let rateLimitErr: unknown = null;
+      const [songsRaw, videosRaw] = await Promise.all([
+        innerTube.postYtmSearch(trimmed, YTM_SONGS_SEARCH_PARAMS, 6000).catch((err) => {
+          if (isHttp429Error(err)) {
+            rateLimitErr = err;
+          } else {
+            console.warn(
+              '[Search] Falha na busca rápida YTM songs:',
+              err instanceof Error ? err.message : err
+            );
+          }
+          return null;
+        }),
+        innerTube.postYtmSearch(trimmed, YTM_VIDEOS_SEARCH_PARAMS, 6000).catch((err) => {
+          if (isHttp429Error(err)) {
+            rateLimitErr = err;
+          }
+          return null;
+        }),
+      ]);
+
+      if (songsRaw && typeof songsRaw === 'object') {
+        ytmSucceeded = true;
         songs = parseYtmSearchTracksResponse(songsRaw, new Set(seenIds), { kind: 'song' }).tracks;
       }
-    } catch (err) {
-      if (isHttp429Error(err)) {
-        throw err;
-      }
-      console.warn(
-        '[Search] Falha na busca rápida YTM songs:',
-        err instanceof Error ? err.message : err
-      );
-    }
-
-    if (songs.length >= FAST_SEARCH_MIN_SONGS) {
-      return songs.slice(0, FAST_SEARCH_TRACKS_LIMIT);
-    }
-
-    let videos: TrackSummary[] = [];
-    try {
-      const videosRaw = await innerTube.postYtmSearch(trimmed, YTM_VIDEOS_SEARCH_PARAMS, 6000);
-      if (videosRaw) {
+      if (videosRaw && typeof videosRaw === 'object') {
+        ytmSucceeded = true;
         videos = parseYtmSearchTracksResponse(videosRaw, new Set(seenIds), { kind: 'video' }).tracks;
       }
-    } catch (err) {
-      if (isHttp429Error(err)) {
-        if (songs.length > 0) {
+
+      if (rateLimitErr && songs.length === 0 && videos.length === 0) {
+        throw rateLimitErr;
+      }
+    } else {
+      try {
+        const songsRaw = await innerTube.postYtmSearch(trimmed, YTM_SONGS_SEARCH_PARAMS, 6000);
+        if (songsRaw && typeof songsRaw === 'object') {
+          ytmSucceeded = true;
+          songs = parseYtmSearchTracksResponse(songsRaw, new Set(seenIds), { kind: 'song' }).tracks;
+        }
+      } catch (err) {
+        if (isHttp429Error(err)) {
+          throw err;
+        }
+        console.warn(
+          '[Search] Falha na busca rápida YTM songs:',
+          err instanceof Error ? err.message : err
+        );
+      }
+
+      if (songs.length >= FAST_SEARCH_MIN_SONGS) {
+        return songs.slice(0, FAST_SEARCH_TRACKS_LIMIT);
+      }
+      if (songs.length >= 1) {
+        // Com poucas músicas, só encerra se o título também casar; busca de 1 palavra ou só pelo artista complementa com Videos
+        const queryTokens = extractQueryTokens(trimmed);
+        if (
+          queryTokens.length >= 2 &&
+          computeTrackQueryCoverage(queryTokens, songs[0]) >= FAST_SEARCH_HIGH_COVERAGE &&
+          trackTitleMatchesQueryBeyondArtist(queryTokens, songs[0])
+        ) {
           return songs.slice(0, FAST_SEARCH_TRACKS_LIMIT);
         }
-        throw err;
+      }
+
+      try {
+        const videosRaw = await innerTube.postYtmSearch(trimmed, YTM_VIDEOS_SEARCH_PARAMS, 6000);
+        if (videosRaw && typeof videosRaw === 'object') {
+          ytmSucceeded = true;
+          videos = parseYtmSearchTracksResponse(videosRaw, new Set(seenIds), { kind: 'video' }).tracks;
+        }
+      } catch (err) {
+        if (isHttp429Error(err)) {
+          if (songs.length > 0) {
+            return songs.slice(0, FAST_SEARCH_TRACKS_LIMIT);
+          }
+          throw err;
+        }
       }
     }
 
@@ -566,13 +641,16 @@ export function createSearchCatalogUseCases({
       return mergeSongFirstResults(trimmed, songs, videos).slice(0, FAST_SEARCH_TRACKS_LIMIT);
     }
 
+    let innerTubeSucceeded = false;
     try {
       const innerTubeRes = await searchInnerTubeBatch(
         trimmed,
         FAST_SEARCH_TRACKS_LIMIT,
         null,
-        seenIds
+        seenIds,
+        1
       );
+      innerTubeSucceeded = true;
       if (innerTubeRes.tracks.length > 0) {
         return innerTubeRes.tracks.slice(0, FAST_SEARCH_TRACKS_LIMIT);
       }
@@ -581,16 +659,22 @@ export function createSearchCatalogUseCases({
         throw err;
       }
       console.warn(
-        '[Search] Falha no fallback InnerTube em searchTracks, acionando instâncias:',
+        '[Search] Falha no fallback InnerTube em searchTracks:',
         err instanceof Error ? err.message : err
       );
+    }
+
+    // Não cascateia para instâncias Invidious quando YTM ou InnerTube já respondeu saudavelmente sem resultados
+    if (ytmSucceeded || innerTubeSucceeded) {
+      return [];
     }
 
     const fallbackRes = await fallback.fetchSearchBatch(
       trimmed,
       FAST_SEARCH_TRACKS_LIMIT,
       seenIds,
-      null
+      null,
+      { timeoutMs: FAST_FALLBACK_TIMEOUT_MS, maxPages: 1 }
     );
     return fallbackRes.tracks.slice(0, FAST_SEARCH_TRACKS_LIMIT);
   }

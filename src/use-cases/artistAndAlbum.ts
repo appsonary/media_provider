@@ -144,7 +144,9 @@ export function createArtistAndAlbumUseCases({
           ? `${fallbackMeta.artist} ${fallbackMeta.title}`
           : fallbackMeta.title;
         const found = await searchFn(query);
-        tracks = (found || []).filter((t) => isValidMusicTrack(t)).slice(0, 12);
+        tracks = (found || [])
+          .filter((t) => isValidMusicTrack(t, { allowShort: true }))
+          .slice(0, 12);
       } catch {
         tracks = [];
       }
@@ -315,7 +317,7 @@ export function createArtistAndAlbumUseCases({
       try {
         const searchFn = hooks?.getSearchTracks?.() || searchTracks;
         const rawTracks = await searchFn(resolvedName);
-        topTracks = (rawTracks || []).filter((t) => isValidMusicTrack(t));
+        topTracks = (rawTracks || []).filter((t) => isValidMusicTrack(t, { allowShort: true }));
       } catch {
         hadNetworkFailure = true;
         topTracks = [];

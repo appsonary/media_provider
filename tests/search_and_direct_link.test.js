@@ -2576,7 +2576,7 @@ test('Fast searchTracks Fallback: falls back to YTM videos when songs < 3, and t
   });
 
   try {
-    // Case A: YTM songs returns 1 item (< 3) -> queries YTM videos once, no artist/browse/InnerTube calls
+    // Case A: YTM songs returns 1 low-coverage item (< 3) -> queries YTM videos once, no artist/browse/InnerTube calls
     const callsA = [];
     global.fetch = async (url, init) => {
       const urlStr = String(url);
@@ -2586,8 +2586,8 @@ test('Fast searchTracks Fallback: falls back to YTM videos when songs < 3, and t
       if (urlStr.includes('music.youtube.com/youtubei/v1/search')) {
         const items =
           body?.params === YTM_SONGS_SEARCH_PARAMS
-            ? [makeYtmItem('song_only_1', 'Rare Track', 'Indie Band')]
-            : [makeYtmItem('vid_extra_1', 'Rare Track (Acoustic)', 'Indie Band')];
+            ? [makeYtmItem('song_only_1', 'Other Song', 'Indie Band')]
+            : [makeYtmItem('vid_extra_1', 'Another Song (Session)', 'Indie Band')];
         return {
           ok: true,
           status: 200,
@@ -2738,6 +2738,504 @@ test('HTTP 429 Propagation: searchTracks and searchTracksPage propagate HTTP 429
   }
 });
 
+test('Fast searchTracks Empty Results: returns [] without Invidious or MediaProviderUnavailableError on HTTP 200 empty, caps InnerTube to 1 page, and still falls back on total outage', async () => {
+  const originalFetch = global.fetch;
+  const { createDefaultMediaProvider } = require('../src/index');
+  const { MediaProviderUnavailableError } = require('../src/contract/mediaProvider');
 
+  try {
+    // 1. YTM + InnerTube both respond HTTP 200 with 0 tracks (even with InnerTube continuation) -> returns [] with 1 InnerTube page and 0 Invidious calls
+    const callsEmpty = [];
+    global.fetch = async (url) => {
+      const urlStr = String(url);
+      callsEmpty.push(urlStr);
 
+      if (urlStr.includes('music.youtube.com/youtubei/v1/search')) {
+        return { ok: true, status: 200, json: async () => ({ contents: {} }) };
+      }
+      if (urlStr.includes('www.youtube.com/youtubei/v1/visitor_id')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ responseContext: { visitorData: 'vis_empty_1' } }),
+        };
+      }
+      if (urlStr.includes('www.youtube.com/youtubei/v1/search')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            contents: {
+              sectionListRenderer: {
+                contents: [
+                  {
+                    itemSectionRenderer: {
+                      contents: [],
+                      continuations: [{ nextContinuationData: { continuation: 'SHOULD_NOT_FETCH_PAGE_2' } }],
+                    },
+                  },
+                ],
+              },
+            },
+          }),
+        };
+      }
+      throw new Error(`Must NOT cascade to ${urlStr} when primary returned HTTP 200 empty`);
+    };
 
+    const p1 = createDefaultMediaProvider();
+    const emptyRes = await p1.searchTracks('Nonexistent Song XYZ 99999');
+    assert.deepStrictEqual(emptyRes, []);
+    assert.strictEqual(
+      callsEmpty.filter((u) => u.includes('www.youtube.com/youtubei/v1/search')).length,
+      1,
+      'searchTracks InnerTube fallback must be capped at 1 page'
+    );
+    assert.strictEqual(
+      callsEmpty.some((u) => u.includes('invidious') || u.includes('nadeko')),
+      false,
+      'Must never call Invidious when YTM/InnerTube responded HTTP 200 empty'
+    );
+
+    // 2. YTM responds HTTP 200 empty and InnerTube fails 503 -> still returns [] without touching Invidious
+    const callsYtmOk = [];
+    global.fetch = async (url) => {
+      const urlStr = String(url);
+      callsYtmOk.push(urlStr);
+      if (urlStr.includes('music.youtube.com/youtubei/v1/search')) {
+        return { ok: true, status: 200, json: async () => ({ contents: {} }) };
+      }
+      if (urlStr.includes('www.youtube.com/youtubei/v1/')) {
+        return { ok: false, status: 503, statusText: 'Unavailable' };
+      }
+      throw new Error(`Must NOT call Invidious (${urlStr}) when YTM responded HTTP 200`);
+    };
+
+    const p2 = createDefaultMediaProvider();
+    const ytmOkRes = await p2.searchTracks('Another Missing Song 12345');
+    assert.deepStrictEqual(ytmOkRes, []);
+    assert.strictEqual(
+      callsYtmOk.some((u) => u.includes('invidious') || u.includes('nadeko')),
+      false
+    );
+
+    // 3. Total outage (both YTM and InnerTube fail 503) -> falls back to Invidious (1 page max)
+    const callsOutage = [];
+    global.fetch = async (url) => {
+      const urlStr = String(url);
+      callsOutage.push(urlStr);
+      if (urlStr.includes('youtube.com/youtubei/v1/')) {
+        return { ok: false, status: 503, statusText: 'Unavailable' };
+      }
+      if (urlStr.includes('/api/v1/search')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { videoId: 'inv_out_001', title: 'Outage Recovery Song', author: 'Band', lengthSeconds: 210 },
+          ],
+        };
+      }
+      return { ok: false, status: 503, statusText: 'Unavailable' };
+    };
+
+    const p3 = createDefaultMediaProvider();
+    const outageRes = await p3.searchTracks('Outage Recovery Song');
+    assert.deepStrictEqual(
+      outageRes.map((t) => t.id),
+      ['inv_out_001']
+    );
+    assert.strictEqual(
+      callsOutage.filter((u) => u.includes('/api/v1/search')).length,
+      1,
+      'searchTracks Invidious fallback must stop after 1 page even when result count < 15'
+    );
+
+    // 4. Total outage including all Invidious instances -> throws MediaProviderUnavailableError
+    global.fetch = async () => ({ ok: false, status: 503, statusText: 'Unavailable' });
+    const p4 = createDefaultMediaProvider();
+    await assert.rejects(
+      () => p4.searchTracks('Complete Network Outage'),
+      (err) => err instanceof MediaProviderUnavailableError
+    );
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('Fast searchTracks High-Coverage & Variant Parallelism: 1 request on high-coverage single song, parallel songs+videos on "Ao Vivo" / "Remix"', async () => {
+  const originalFetch = global.fetch;
+  const { createDefaultMediaProvider } = require('../src/index');
+  const {
+    YTM_SONGS_SEARCH_PARAMS,
+    YTM_VIDEOS_SEARCH_PARAMS,
+  } = require('../src/infra/innerTubeClient');
+
+  const makeYtmShelf = (items) => ({
+    contents: {
+      tabbedSearchResultsRenderer: {
+        tabs: [
+          {
+            tabRenderer: {
+              content: {
+                sectionListRenderer: {
+                  contents: [{ musicShelfRenderer: { contents: items } }],
+                },
+              },
+            },
+          },
+        ],
+      },
+    },
+  });
+
+  const makeYtmItem = (id, title, artist) => ({
+    musicResponsiveListItemRenderer: {
+      playlistItemData: { videoId: id },
+      flexColumns: [
+        { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: title }] } } },
+        {
+          musicResponsiveListItemFlexColumnRenderer: {
+            text: { runs: [{ text: artist }, { text: ' • ' }, { text: '3:20' }] },
+          },
+        },
+      ],
+    },
+  });
+
+  try {
+    // 1. Single official song with high query coverage (>= 0.75) returns in 1 request without querying YTM Videos
+    const callsSingle = [];
+    global.fetch = async (url, init) => {
+      const body = init?.body ? JSON.parse(init.body) : null;
+      callsSingle.push(body?.params);
+      if (body?.params === YTM_SONGS_SEARCH_PARAMS) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => makeYtmShelf([makeYtmItem('exact_song_1', 'Rare Track', 'Indie Band')]),
+        };
+      }
+      throw new Error(`Must NOT perform second request when songs[0] already has high coverage`);
+    };
+
+    const p1 = createDefaultMediaProvider();
+    const resSingle = await p1.searchTracks('Indie Band Rare Track');
+    assert.deepStrictEqual(callsSingle, [YTM_SONGS_SEARCH_PARAMS]);
+    assert.deepStrictEqual(
+      resSingle.map((t) => t.id),
+      ['exact_song_1']
+    );
+
+    // 2. Variant query ("Ao Vivo") dispatches YTM Songs and YTM Videos in parallel (even when Songs returns >= 3 studio items)
+    let resolveSongs;
+    let videosStartedWhileSongsPending = false;
+    let songsPending = false;
+    const variantParams = [];
+
+    global.fetch = (url, init) => {
+      const body = init?.body ? JSON.parse(init.body) : null;
+      variantParams.push(body?.params);
+
+      if (body?.params === YTM_SONGS_SEARCH_PARAMS) {
+        songsPending = true;
+        return new Promise((resolve) => {
+          resolveSongs = () => {
+            songsPending = false;
+            resolve({
+              ok: true,
+              status: 200,
+              json: async () =>
+                makeYtmShelf([
+                  makeYtmItem('studio_1', 'Música', 'Artista'),
+                  makeYtmItem('studio_2', 'Música (Versão Estúdio)', 'Artista'),
+                  makeYtmItem('studio_3', 'Música (Remaster)', 'Artista'),
+                ]),
+            });
+          };
+        });
+      }
+
+      if (body?.params === YTM_VIDEOS_SEARCH_PARAMS) {
+        videosStartedWhileSongsPending = songsPending;
+        if (resolveSongs) resolveSongs();
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () =>
+            makeYtmShelf([makeYtmItem('live_vid_1', 'Artista - Música (Ao Vivo)', 'Artista')]),
+        });
+      }
+
+      throw new Error(`Unexpected fetch in variant test: ${url}`);
+    };
+
+    const p2 = createDefaultMediaProvider();
+    const resLive = await p2.searchTracks('Artista Música Ao Vivo');
+    assert.strictEqual(
+      videosStartedWhileSongsPending,
+      true,
+      'Variant query must fire YTM Songs and YTM Videos in parallel'
+    );
+    assert.strictEqual(variantParams.length, 2);
+    assert.strictEqual(
+      resLive[0].id,
+      'live_vid_1',
+      'Live video variant must be promoted ahead of studio songs'
+    );
+
+    // 3. Variant query ("Remix") also queries songs + videos in parallel and surfaces the remix
+    const remixCalls = [];
+    global.fetch = async (url, init) => {
+      const body = init?.body ? JSON.parse(init.body) : null;
+      remixCalls.push(body?.params);
+      if (body?.params === YTM_SONGS_SEARCH_PARAMS) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () =>
+            makeYtmShelf([
+              makeYtmItem('orig_1', 'Blinding Lights', 'The Weeknd'),
+              makeYtmItem('orig_2', 'Save Your Tears', 'The Weeknd'),
+              makeYtmItem('orig_3', 'Starboy', 'The Weeknd'),
+            ]),
+        };
+      }
+      if (body?.params === YTM_VIDEOS_SEARCH_PARAMS) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () =>
+            makeYtmShelf([makeYtmItem('remix_vid_1', 'Blinding Lights (Club Remix)', 'DJ Remix')]),
+        };
+      }
+      throw new Error(`Unexpected fetch in remix test: ${url}`);
+    };
+
+    const p3 = createDefaultMediaProvider();
+    const resRemix = await p3.searchTracks('Blinding Lights Remix');
+    assert.strictEqual(remixCalls.length, 2);
+    assert.strictEqual(resRemix[0].id, 'remix_vid_1');
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+function createYtmSearchFixtures() {
+  const makeItem = (id, title, artist, duration = '3:20') => ({
+    musicResponsiveListItemRenderer: {
+      playlistItemData: { videoId: id },
+      flexColumns: [
+        { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: title }] } } },
+        {
+          musicResponsiveListItemFlexColumnRenderer: {
+            text: { runs: [{ text: artist }, { text: ' • ' }, { text: duration }] },
+          },
+        },
+      ],
+    },
+  });
+  const makeShelf = (items) => ({
+    contents: {
+      tabbedSearchResultsRenderer: {
+        tabs: [
+          {
+            tabRenderer: {
+              content: {
+                sectionListRenderer: { contents: [{ musicShelfRenderer: { contents: items } }] },
+              },
+            },
+          },
+        ],
+      },
+    },
+  });
+  return { makeItem, makeShelf };
+}
+
+test('searchTracksPage Empty Results: returns empty page with artists and no Invidious when YTM and/or InnerTube respond HTTP 200 empty, and still falls back when both fail', async () => {
+  const originalFetch = global.fetch;
+  const { createDefaultMediaProvider } = require('../src/index');
+  const { MediaProviderUnavailableError } = require('../src/contract/mediaProvider');
+  const {
+    YTM_SONGS_SEARCH_PARAMS,
+    YTM_VIDEOS_SEARCH_PARAMS,
+  } = require('../src/infra/innerTubeClient');
+  const { makeShelf } = createYtmSearchFixtures();
+
+  const okJson = (data) => ({ ok: true, status: 200, json: async () => data });
+  const unavailable = { ok: false, status: 503, statusText: 'Unavailable' };
+  const artistShelf = makeShelf([
+    {
+      musicResponsiveListItemRenderer: {
+        navigationEndpoint: { browseEndpoint: { browseId: 'UC_empty_artist' } },
+        flexColumns: [
+          { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: 'Some Artist' }] } } },
+        ],
+      },
+    },
+  ]);
+
+  const installFetch = ({ songsOk, videosOk, innerTubeOk, invidiousOk = false }) => {
+    const invidiousCalls = [];
+    global.fetch = async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.includes('music.youtube.com/youtubei/v1/search')) {
+        const { params } = JSON.parse(init.body);
+        if (params === YTM_SONGS_SEARCH_PARAMS) return songsOk ? okJson({ contents: {} }) : unavailable;
+        if (params === YTM_VIDEOS_SEARCH_PARAMS) return videosOk ? okJson({ contents: {} }) : unavailable;
+        return okJson(artistShelf);
+      }
+      if (urlStr.includes('www.youtube.com/youtubei/v1/search')) {
+        return innerTubeOk ? okJson({ contents: {} }) : unavailable;
+      }
+      if (urlStr.includes('/api/v1/search')) {
+        invidiousCalls.push(urlStr);
+        return invidiousOk
+          ? okJson([{ videoId: 'inv_page_01', title: 'Recovered', author: 'Band', lengthSeconds: 210 }])
+          : unavailable;
+      }
+      return unavailable;
+    };
+    return invidiousCalls;
+  };
+
+  try {
+    const healthyScenarios = [
+      { songsOk: true, videosOk: true, innerTubeOk: true },
+      { songsOk: true, videosOk: false, innerTubeOk: false },
+      { songsOk: false, videosOk: true, innerTubeOk: false },
+      { songsOk: false, videosOk: false, innerTubeOk: true },
+    ];
+    for (const scenario of healthyScenarios) {
+      const label = JSON.stringify(scenario);
+      const invidiousCalls = installFetch(scenario);
+      const page = await createDefaultMediaProvider().searchTracksPage('Nonexistent Song XYZ 99999');
+      assert.deepStrictEqual(Object.keys(page).sort(), ['artists', 'continuationToken', 'tracks'], label);
+      assert.deepStrictEqual(page.tracks, [], label);
+      assert.deepStrictEqual(page.artists.map((a) => a.id), ['UC_empty_artist'], label);
+      assert.strictEqual(page.continuationToken, null, label);
+      assert.strictEqual(invidiousCalls.length, 0, label);
+    }
+
+    const bothDown = { songsOk: false, videosOk: false, innerTubeOk: false };
+    const recoveredCalls = installFetch({ ...bothDown, invidiousOk: true });
+    const recovered = await createDefaultMediaProvider().searchTracksPage('Recovered Band');
+    assert.strictEqual(recovered.tracks[0].id, 'inv_page_01');
+    assert.ok(recoveredCalls.length > 0, 'Total primary outage must still reach Invidious');
+
+    installFetch(bothDown);
+    await assert.rejects(
+      () => createDefaultMediaProvider().searchTracksPage('Complete Network Outage'),
+      (err) => err instanceof MediaProviderUnavailableError
+    );
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('Fast searchTracks Early Return: requires a title match beyond the artist name and >= 2 query tokens, and treats "Tiny Desk" as a video variant', async () => {
+  const originalFetch = global.fetch;
+  const { createDefaultMediaProvider } = require('../src/index');
+  const {
+    YTM_SONGS_SEARCH_PARAMS,
+    YTM_VIDEOS_SEARCH_PARAMS,
+  } = require('../src/infra/innerTubeClient');
+  const { makeItem, makeShelf } = createYtmSearchFixtures();
+
+  const runSearch = async (query, songs, videos) => {
+    const params = [];
+    global.fetch = async (url, init) => {
+      assert.ok(String(url).includes('music.youtube.com/youtubei/v1/search'), `Unexpected fetch: ${url}`);
+      const body = JSON.parse(init.body);
+      params.push(body.params);
+      const items = body.params === YTM_SONGS_SEARCH_PARAMS ? songs : videos;
+      return { ok: true, status: 200, json: async () => makeShelf(items) };
+    };
+    const tracks = await createDefaultMediaProvider().searchTracks(query);
+    return { ids: tracks.map((t) => t.id), params };
+  };
+  const SONGS_THEN_VIDEOS = [YTM_SONGS_SEARCH_PARAMS, YTM_VIDEOS_SEARCH_PARAMS];
+
+  try {
+    // 3/4 dos tokens batem só no artista: precisa consultar Videos
+    const lana = await runSearch(
+      'Lana Del Rey Serial',
+      [makeItem('lana_song_1', 'Summertime Sadness', 'Lana Del Rey')],
+      [makeItem('lana_video1', 'Serial Killer', 'Lana Del Rey')]
+    );
+    assert.deepStrictEqual(lana.params, SONGS_THEN_VIDEOS);
+    assert.ok(lana.ids.includes('lana_video1'), 'Must surface "Serial Killer" from YTM Videos');
+
+    // Busca só pelo artista e busca de 1 palavra também complementam com Videos
+    const artistOnly = await runSearch(
+      'Lana Del Rey',
+      [makeItem('lana_song_1', 'Summertime Sadness', 'Lana Del Rey')],
+      [makeItem('lana_video1', 'Serial Killer', 'Lana Del Rey')]
+    );
+    assert.deepStrictEqual(artistOnly.params, SONGS_THEN_VIDEOS);
+    assert.deepStrictEqual(artistOnly.ids, ['lana_song_1', 'lana_video1']);
+
+    const singleToken = await runSearch(
+      'YungLixo',
+      [makeItem('lixo_song_1', 'Faixa Oficial', 'YungLixo')],
+      [makeItem('lixo_video1', 'Faixa Indie', 'YungLixo')]
+    );
+    assert.deepStrictEqual(singleToken.params, SONGS_THEN_VIDEOS);
+    assert.deepStrictEqual(singleToken.ids, ['lixo_song_1', 'lixo_video1']);
+
+    // Título casa: continua em 1 request (e preserva a faixa oficial curta)
+    const majesty = await runSearch(
+      'The Beatles Her Majesty',
+      [makeItem('beatles_hm1', 'Her Majesty', 'The Beatles', '0:26')],
+      []
+    );
+    assert.deepStrictEqual(majesty.params, [YTM_SONGS_SEARCH_PARAMS]);
+    assert.deepStrictEqual(majesty.ids, ['beatles_hm1']);
+
+    // "Tiny Desk": songs + videos em paralelo, mesmo com 3 faixas de estúdio
+    let releaseSongs;
+    let videosStartedWhileSongsPending = false;
+    const songsGate = new Promise((resolve) => {
+      releaseSongs = resolve;
+    });
+    let songsPending = false;
+    const tinyDeskParams = [];
+    global.fetch = async (url, init) => {
+      const { params } = JSON.parse(init.body);
+      tinyDeskParams.push(params);
+      if (params === YTM_SONGS_SEARCH_PARAMS) {
+        songsPending = true;
+        // Sem paralelismo, o timeout libera a resposta para o teste falhar na asserção em vez de travar
+        const timer = setTimeout(releaseSongs, 500);
+        await songsGate;
+        clearTimeout(timer);
+        songsPending = false;
+        return {
+          ok: true,
+          status: 200,
+          json: async () =>
+            makeShelf([
+              makeItem('mac_studio1', 'Ladders', 'Mac Miller'),
+              makeItem('mac_studio2', 'Small Worlds', 'Mac Miller'),
+              makeItem('mac_studio3', '2009', 'Mac Miller'),
+            ]),
+        };
+      }
+      videosStartedWhileSongsPending = songsPending;
+      releaseSongs();
+      return {
+        ok: true,
+        status: 200,
+        json: async () =>
+          makeShelf([makeItem('mac_tinydsk', 'Mac Miller: NPR Music Tiny Desk Concert', 'NPR Music', '17:30')]),
+      };
+    };
+    const tinyDesk = await createDefaultMediaProvider().searchTracks('Mac Miller Tiny Desk');
+    assert.strictEqual(videosStartedWhileSongsPending, true);
+    assert.deepStrictEqual(tinyDeskParams, SONGS_THEN_VIDEOS);
+    assert.strictEqual(tinyDesk[0].id, 'mac_tinydsk');
+  } finally {
+    global.fetch = originalFetch;
+  }
+});

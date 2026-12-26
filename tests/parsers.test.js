@@ -680,7 +680,7 @@ test('Parsers: YTM Song-First parser (Page 1 + continuation + multi-artist + w54
     'https://i.ytimg.com/vi/wzMrK-aGCug/hq720.jpg'
   );
 
-  // 2. parseYtmSearchTracksResponse (Page 1: ATV, multi-artist, stats/views skipped, short filtered)
+  // 2. parseYtmSearchTracksResponse (Page 1: ATV, multi-artist, stats/views skipped, #shorts filtered)
   const page1Payload = {
     contents: {
       tabbedSearchResultsRenderer: {
@@ -811,7 +811,7 @@ test('Parsers: YTM Song-First parser (Page 1 + continuation + multi-artist + w54
                               flexColumns: [
                                 {
                                   musicResponsiveListItemFlexColumnRenderer: {
-                                    text: { runs: [{ text: 'Tiny Clip' }] },
+                                    text: { runs: [{ text: 'Tiny Clip #shorts' }] },
                                   },
                                 },
                                 {
@@ -1750,4 +1750,60 @@ test('Provider Contract Helpers: resolveFallbackArtworkUrl, normalizeProviderArt
   assert.strictEqual(titleReconciled.title, 'Blue Lights | A COLORS SHOW');
   assert.strictEqual(titleReconciled.titleChanged, true);
   assert.strictEqual(titleReconciled.artistChanged, false);
+});
+
+test('Parsers: parseYtmSearchTracksResponse preserves official short songs (< 45s) for kind=song while kind=video keeps filtering < 45s clips', () => {
+  const makeYtmShelf = (items) => ({
+    contents: {
+      tabbedSearchResultsRenderer: {
+        tabs: [
+          {
+            tabRenderer: {
+              content: {
+                sectionListRenderer: {
+                  contents: [{ musicShelfRenderer: { contents: items } }],
+                },
+              },
+            },
+          },
+        ],
+      },
+    },
+  });
+
+  const makeItem = (videoId, title, artist, duration) => ({
+    musicResponsiveListItemRenderer: {
+      playlistItemData: { videoId },
+      flexColumns: [
+        { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: title }] } } },
+        {
+          musicResponsiveListItemFlexColumnRenderer: {
+            text: { runs: [{ text: artist }, { text: ' • ' }, { text: duration }] },
+          },
+        },
+      ],
+    },
+  });
+
+  const payload = makeYtmShelf([
+    makeItem('her_majesty', 'Her Majesty', 'The Beatles', '0:23'),
+    makeItem('short_tag01', 'Snippet #shorts', 'Uploader', '0:20'),
+    makeItem('pov_clip_01', 'POV: when the chorus hits', 'Uploader', '0:30'),
+    makeItem('full_song01', 'Something', 'The Beatles', '3:02'),
+  ]);
+
+  const parsedSongs = parseYtmSearchTracksResponse(payload, new Set(), { kind: 'song' });
+  assert.deepStrictEqual(
+    parsedSongs.tracks.map((t) => t.id),
+    ['her_majesty', 'full_song01'],
+    'kind=song must preserve official short tracks (< 45s) while still rejecting #shorts and non-music phrases'
+  );
+  assert.strictEqual(parsedSongs.tracks[0].duration, 23);
+
+  const parsedVideos = parseYtmSearchTracksResponse(payload, new Set(), { kind: 'video' });
+  assert.deepStrictEqual(
+    parsedVideos.tracks.map((t) => t.id),
+    ['full_song01'],
+    'kind=video must continue filtering clips shorter than 45s'
+  );
 });
