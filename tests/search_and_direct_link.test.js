@@ -3239,3 +3239,56 @@ test('Fast searchTracks Early Return: requires a title match beyond the artist n
     global.fetch = originalFetch;
   }
 });
+
+test('Fast searchTracks Fallback Filter: drops < 45s videos from InnerTube and Invidious while keeping unknown durations', async () => {
+  const originalFetch = global.fetch;
+  const { createDefaultMediaProvider } = require('../src/index');
+  const okJson = (data) => ({ ok: true, status: 200, json: async () => data });
+  const unavailable = { ok: false, status: 503, statusText: 'Unavailable' };
+  const makeVideo = (videoId, duration) => ({
+    videoRenderer: {
+      videoId,
+      title: { runs: [{ text: 'Some Song' }] },
+      ownerText: { runs: [{ text: 'Band' }] },
+      ...(duration ? { lengthText: { simpleText: duration } } : {}),
+    },
+  });
+
+  const searchWithInnerTube = async (videos) => {
+    let invidiousCalls = 0;
+    global.fetch = async (url) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/api/v1/search')) invidiousCalls += 1;
+      if (!urlStr.includes('www.youtube.com/youtubei/v1/search')) return unavailable;
+      return okJson({
+        contents: { sectionListRenderer: { contents: [{ itemSectionRenderer: { contents: videos } }] } },
+      });
+    };
+    const tracks = await createDefaultMediaProvider().searchTracks('Some Song Band');
+    return { ids: tracks.map((t) => t.id), invidiousCalls };
+  };
+
+  try {
+    const mixed = await searchWithInnerTube([
+      makeVideo('it_short_01', '0:20'),
+      makeVideo('it_full_001', '3:20'),
+      makeVideo('it_unknown1'),
+    ]);
+    assert.deepStrictEqual(mixed.ids, ['it_full_001', 'it_unknown1']);
+
+    const onlyShorts = await searchWithInnerTube([makeVideo('it_short_01', '0:20')]);
+    assert.deepStrictEqual(onlyShorts, { ids: [], invidiousCalls: 0 });
+
+    global.fetch = async (url) =>
+      String(url).includes('/api/v1/search')
+        ? okJson([
+            { videoId: 'inv_short_1', title: 'Some Song', author: 'Band', lengthSeconds: 20 },
+            { videoId: 'inv_full_01', title: 'Some Song', author: 'Band', lengthSeconds: 200 },
+          ])
+        : unavailable;
+    const invidious = await createDefaultMediaProvider().searchTracks('Some Song Band');
+    assert.deepStrictEqual(invidious.map((t) => t.id), ['inv_full_01']);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});

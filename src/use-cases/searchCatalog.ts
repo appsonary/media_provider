@@ -9,7 +9,7 @@ import {
   SearchPageResult,
   TrackSummary,
 } from '../contract/mediaProvider';
-import { inferDominantArtistFromTracks } from '../contract/trackMetadata';
+import { inferDominantArtistFromTracks, isValidMusicTrack } from '../contract/trackMetadata';
 import {
   pickPreferredTrackArtist,
   pickPreferredTrackTitle,
@@ -651,8 +651,10 @@ export function createSearchCatalogUseCases({
         1
       );
       innerTubeSucceeded = true;
-      if (innerTubeRes.tracks.length > 0) {
-        return innerTubeRes.tracks.slice(0, FAST_SEARCH_TRACKS_LIMIT);
+      // InnerTube e Invidious devolvem vídeos comuns: descarta Shorts/teasers (< 45s), como já ocorre em YTM Videos
+      const validTracks = innerTubeRes.tracks.filter((t) => isValidMusicTrack(t));
+      if (validTracks.length > 0) {
+        return validTracks.slice(0, FAST_SEARCH_TRACKS_LIMIT);
       }
     } catch (err) {
       if (isHttp429Error(err)) {
@@ -676,7 +678,9 @@ export function createSearchCatalogUseCases({
       null,
       { timeoutMs: FAST_FALLBACK_TIMEOUT_MS, maxPages: 1 }
     );
-    return fallbackRes.tracks.slice(0, FAST_SEARCH_TRACKS_LIMIT);
+    return fallbackRes.tracks
+      .filter((t) => isValidMusicTrack(t))
+      .slice(0, FAST_SEARCH_TRACKS_LIMIT);
   }
 
   return {
