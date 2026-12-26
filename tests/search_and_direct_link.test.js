@@ -3292,3 +3292,71 @@ test('Fast searchTracks Fallback Filter: drops < 45s videos from InnerTube and I
     global.fetch = originalFetch;
   }
 });
+
+test('searchTracksPage Fallback Filter: drops < 45s videos from InnerTube and Invidious on first and continuation pages', async () => {
+  const originalFetch = global.fetch;
+  const { createDefaultMediaProvider } = require('../src/index');
+  const okJson = (data) => ({ ok: true, status: 200, json: async () => data });
+  const unavailable = { ok: false, status: 503, statusText: 'Unavailable' };
+  const makeVideo = (videoId, duration) => ({
+    videoRenderer: {
+      videoId,
+      title: { runs: [{ text: 'Some Song' }] },
+      ownerText: { runs: [{ text: 'Band' }] },
+      ...(duration ? { lengthText: { simpleText: duration } } : {}),
+    },
+  });
+  const makePage = (videos, continuation) =>
+    okJson({
+      contents: {
+        sectionListRenderer: {
+          contents: [{ itemSectionRenderer: { contents: videos } }],
+          ...(continuation ? { continuations: [{ nextContinuationData: { continuation } }] } : {}),
+        },
+      },
+    });
+
+  try {
+    // InnerTube: uma página só com vídeos curtos não conta para o alvo, então busca a próxima
+    global.fetch = async (url, init) => {
+      if (!String(url).includes('www.youtube.com/youtubei/v1/search')) return unavailable;
+      const { continuation } = JSON.parse(init.body);
+      if (!continuation) return makePage([makeVideo('it_short_01', '0:20')], 'PAGE_2');
+      if (continuation === 'PAGE_2') {
+        return makePage([makeVideo('it_full_001', '3:20'), makeVideo('it_unknown1')], 'PAGE_3');
+      }
+      return makePage([makeVideo('it_short_02', '0:15'), makeVideo('it_full_002', '4:00')]);
+    };
+    const provider1 = createDefaultMediaProvider();
+    const first = await provider1.searchTracksPage('Some Song Band', { targetCount: 2 });
+    assert.deepStrictEqual(first.tracks.map((t) => t.id), ['it_full_001', 'it_unknown1']);
+    assert.strictEqual(first.continuationToken, 'PAGE_3');
+    const second = await provider1.searchTracksPage('Some Song Band', {
+      targetCount: 2,
+      continuationToken: first.continuationToken,
+    });
+    assert.deepStrictEqual(second.tracks.map((t) => t.id), ['it_full_002']);
+
+    // Invidious: página inicial e continuação via cursor
+    global.fetch = async (url) => {
+      const match = /\/api\/v1\/search.*[?&]page=(\d+)/.exec(String(url));
+      if (!match) return unavailable;
+      const n = match[1];
+      return okJson([
+        { videoId: `inv_short_${n}`, title: 'Some Song', author: 'Band', lengthSeconds: 20 },
+        { videoId: `inv_full_0${n}`, title: 'Some Song', author: 'Band', lengthSeconds: 200 },
+      ]);
+    };
+    const provider2 = createDefaultMediaProvider();
+    const invFirst = await provider2.searchTracksPage('Some Song Band', { targetCount: 2 });
+    assert.deepStrictEqual(invFirst.tracks.map((t) => t.id), ['inv_full_01']);
+    assert.ok(invFirst.continuationToken, 'Must keep the cursor so Load More still works');
+    const invSecond = await provider2.searchTracksPage('Some Song Band', {
+      targetCount: 2,
+      continuationToken: invFirst.continuationToken,
+    });
+    assert.deepStrictEqual(invSecond.tracks.map((t) => t.id), ['inv_full_02']);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});

@@ -363,7 +363,8 @@ export function createSearchCatalogUseCases({
     while (collected.length < targetCount && hops < maxPages) {
       const data = await innerTube.postSearch(query, token);
       const page = parseInnerTubeSearchResponse(data, seenIds);
-      collected.push(...page.tracks);
+      // Busca comum do YouTube: descarta Shorts/teasers (< 45s), como já ocorre em YTM Videos
+      collected.push(...page.tracks.filter((t) => isValidMusicTrack(t)));
       token = page.continuationToken;
       hops += 1;
 
@@ -373,6 +374,13 @@ export function createSearchCatalogUseCases({
     }
 
     return { tracks: collected, continuationToken: token };
+  }
+
+  async function searchFallbackBatch(
+    ...args: Parameters<FallbackInstancesClient['fetchSearchBatch']>
+  ): Promise<SearchPageResult> {
+    const res = await fallback.fetchSearchBatch(...args);
+    return { ...res, tracks: res.tracks.filter((t) => isValidMusicTrack(t)) };
   }
 
   async function searchTracksPage(
@@ -509,7 +517,7 @@ export function createSearchCatalogUseCases({
       return { tracks: [], artists: primaryArtists, continuationToken: null };
     }
 
-    const fallbackRes = await fallback.fetchSearchBatch(
+    const fallbackRes = await searchFallbackBatch(
       trimmed,
       targetCount,
       seenIds,
@@ -651,10 +659,8 @@ export function createSearchCatalogUseCases({
         1
       );
       innerTubeSucceeded = true;
-      // InnerTube e Invidious devolvem vídeos comuns: descarta Shorts/teasers (< 45s), como já ocorre em YTM Videos
-      const validTracks = innerTubeRes.tracks.filter((t) => isValidMusicTrack(t));
-      if (validTracks.length > 0) {
-        return validTracks.slice(0, FAST_SEARCH_TRACKS_LIMIT);
+      if (innerTubeRes.tracks.length > 0) {
+        return innerTubeRes.tracks.slice(0, FAST_SEARCH_TRACKS_LIMIT);
       }
     } catch (err) {
       if (isHttp429Error(err)) {
@@ -671,16 +677,14 @@ export function createSearchCatalogUseCases({
       return [];
     }
 
-    const fallbackRes = await fallback.fetchSearchBatch(
+    const fallbackRes = await searchFallbackBatch(
       trimmed,
       FAST_SEARCH_TRACKS_LIMIT,
       seenIds,
       null,
       { timeoutMs: FAST_FALLBACK_TIMEOUT_MS, maxPages: 1 }
     );
-    return fallbackRes.tracks
-      .filter((t) => isValidMusicTrack(t))
-      .slice(0, FAST_SEARCH_TRACKS_LIMIT);
+    return fallbackRes.tracks.slice(0, FAST_SEARCH_TRACKS_LIMIT);
   }
 
   return {
